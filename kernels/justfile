@@ -1,0 +1,53 @@
+# The kernels, on the machine that runs them:
+#   just -f kernels/justfile install spare
+#   just -f kernels/justfile boot spare
+# names: linux (7.3, the baseline), spare (7.3), mitosis-4.17, hydra-6.5.
+# A plain reboot goes back to Debian's kernel. Carrefour is not booted, it runs
+# in a VM: just bench-carrefour.
+
+default:
+    @just --list
+
+# build and install, from Debian's kernel the first time
+install name:
+    #!/usr/bin/env bash
+    set -euxo pipefail
+    export INSTALL_MOD_STRIP=1 # the root partition is small
+    case {{name}} in
+    linux | spare)
+        src=$PWD/spare-7.3 out=$PWD/build/{{name}}
+        mkdir -p $out
+        if [ {{name}} = linux ]; then # SPARe's sources without SPARe
+            src=$PWD/build/linux-7.3
+            rm -rf $src && cp -r spare-7.3 $src
+            patch -d $src -p1 -R -s < spare-7.3.patch
+        fi
+        # both are 7.3.0: keep their modules apart
+        kmake() { make -C $src O=$out LLVM=1 LOCALVERSION=-{{name}} -j$(nproc) "$@"; }
+        if [ ! -f $out/.config ]; then
+            cat /boot/config-$(uname -r) spare-7.3.config > $out/.config
+            kmake olddefconfig
+        fi
+        kmake bzImage modules
+        kmake modules_install
+        rm -f $out/vmlinuz-* $out/initrd.img-*
+        kmake INSTALL_PATH=$out install
+        cp $out/.config /boot/config-7.3.0-{{name}}
+        update-initramfs -c -k 7.3.0-{{name}} -b $out ;;
+    *)
+        [ -f {{name}}/.config ] || cp {{name}}.config {{name}}/.config
+        cd {{name}} && just build install ;;
+    esac
+
+# kexec into it, the ssh connection drops
+boot name:
+    #!/usr/bin/env bash
+    set -euxo pipefail
+    sync
+    case {{name}} in
+    linux | spare)
+        kexec -l build/{{name}}/vmlinuz-* --initrd build/{{name}}/initrd.img-* \
+            --command-line="$(sed 's/ no5lvl//; s/ panic=10//' /proc/cmdline) no5lvl panic=10"
+        kexec -e ;;
+    *) cd {{name}} && just kexec ;;
+    esac
