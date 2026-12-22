@@ -1,0 +1,5223 @@
+diff --git a/.clang-format b/.clang-format
+index 5ef5743b77c9..94134315aad3 100644
+--- a/.clang-format
++++ b/.clang-format
+@@ -427,6 +427,7 @@ ForEachMacros:
+   - 'for_each_reserved_child_of_node'
+   - 'for_each_reserved_mem_range'
+   - 'for_each_reserved_mem_region'
++  - 'for_each_repl_pgd'
+   - 'for_each_rtd_ch_maps'
+   - 'for_each_rtd_codec_dais'
+   - 'for_each_rtd_components'
+diff --git a/arch/x86/mm/tlb.c b/arch/x86/mm/tlb.c
+index 0c4da320831c..5bc3b1080b7b 100644
+--- a/arch/x86/mm/tlb.c
++++ b/arch/x86/mm/tlb.c
+@@ -13,6 +13,7 @@
+ #include <linux/mmu_notifier.h>
+ #include <linux/mmu_context.h>
+ #include <linux/kvm_types.h>
++#include <linux/numa_replication.h>
+ 
+ #include <asm/tlbflush.h>
+ #include <asm/mmu_context.h>
+@@ -806,7 +807,7 @@ void switch_mm_irqs_off(struct mm_struct *unused, struct mm_struct *next,
+ 	 * isn't free.
+ 	 */
+ #ifdef CONFIG_DEBUG_VM
+-	if (WARN_ON_ONCE(__read_cr3() != build_cr3(prev->pgd, prev_asid,
++	if (WARN_ON_ONCE(__read_cr3() != build_cr3(repl_get_numa_pgd(prev), prev_asid,
+ 						   tlbstate_lam_cr3_mask()))) {
+ 		/*
+ 		 * If we were to BUG here, we'd be very likely to kill
+@@ -948,12 +949,12 @@ void switch_mm_irqs_off(struct mm_struct *unused, struct mm_struct *next,
+ 		VM_WARN_ON_ONCE(is_global_asid(ns.asid));
+ 		this_cpu_write(cpu_tlbstate.ctxs[ns.asid].ctx_id, next->context.ctx_id);
+ 		this_cpu_write(cpu_tlbstate.ctxs[ns.asid].tlb_gen, next_tlb_gen);
+-		load_new_mm_cr3(next->pgd, ns.asid, new_lam, true);
++		load_new_mm_cr3(repl_get_numa_pgd(next), ns.asid, new_lam, true);
+ 
+ 		trace_tlb_flush(TLB_FLUSH_ON_TASK_SWITCH, TLB_FLUSH_ALL);
+ 	} else {
+ 		/* The new ASID is already up to date. */
+-		load_new_mm_cr3(next->pgd, ns.asid, new_lam, false);
++		load_new_mm_cr3(repl_get_numa_pgd(next), ns.asid, new_lam, false);
+ 
+ 		trace_tlb_flush(TLB_FLUSH_ON_TASK_SWITCH, 0);
+ 	}
+@@ -1064,7 +1065,7 @@ void initialize_tlbstate_and_flush(void)
+ 	unsigned long cr3 = __read_cr3();
+ 
+ 	/* Assert that CR3 already references the right mm. */
+-	WARN_ON((cr3 & CR3_ADDR_MASK) != __pa(mm->pgd));
++	WARN_ON((cr3 & CR3_ADDR_MASK) != __pa(repl_get_numa_pgd(mm)));
+ 
+ 	/* LAM expected to be disabled */
+ 	WARN_ON(cr3 & (X86_CR3_LAM_U48 | X86_CR3_LAM_U57));
+@@ -1079,7 +1080,7 @@ void initialize_tlbstate_and_flush(void)
+ 		!(cr4_read_shadow() & X86_CR4_PCIDE));
+ 
+ 	/* Disable LAM, force ASID 0 and force a TLB flush. */
+-	write_cr3(build_cr3(mm->pgd, 0, 0));
++	write_cr3(build_cr3(repl_get_numa_pgd(mm), 0, 0));
+ 
+ 	/* Reinitialize tlbstate. */
+ 	this_cpu_write(cpu_tlbstate.last_user_mm_spec, LAST_USER_MM_INIT);
+@@ -1526,7 +1527,7 @@ void flush_tlb_kernel_range(unsigned long start, unsigned long end)
+ unsigned long __get_current_cr3_fast(void)
+ {
+ 	unsigned long cr3 =
+-		build_cr3(this_cpu_read(cpu_tlbstate.loaded_mm)->pgd,
++		build_cr3(repl_get_numa_pgd(this_cpu_read(cpu_tlbstate.loaded_mm)),
+ 			  this_cpu_read(cpu_tlbstate.loaded_mm_asid),
+ 			  tlbstate_lam_cr3_mask());
+ 
+@@ -1739,7 +1740,7 @@ bool nmi_uaccess_okay(void)
+ 	if (loaded_mm != current_mm)
+ 		return false;
+ 
+-	VM_WARN_ON_ONCE(__pa(current_mm->pgd) != read_cr3_pa());
++	VM_WARN_ON_ONCE(__pa(repl_get_numa_pgd(current_mm)) != read_cr3_pa());
+ 
+ 	return true;
+ }
+diff --git a/fs/exec.c b/fs/exec.c
+index a5269b5e00df..5b0e34782926 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -70,6 +70,7 @@
+ #include <linux/user_events.h>
+ #include <linux/rseq.h>
+ #include <linux/ksm.h>
++#include <linux/numa_replication.h>
+ 
+ #include <linux/uaccess.h>
+ #include <asm/mmu_context.h>
+@@ -1392,6 +1393,8 @@ void setup_new_exec(struct linux_binprm * bprm)
+ 	 * some architectures like powerpc
+ 	 */
+ 	me->mm->task_size = TASK_SIZE;
++	if (repl_has_pgds(me->mm))
++		repl_window_init(me->mm);
+ 	up_write(&me->signal->exec_update_lock);
+ 	mutex_unlock(&me->signal->cred_guard_mutex);
+ 
+diff --git a/fs/proc/base.c b/fs/proc/base.c
+index 6a39de424f62..b2ea1d42f268 100644
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -100,6 +100,7 @@
+ #include <linux/ksm.h>
+ #include <uapi/linux/lsm.h>
+ #include <trace/events/oom.h>
++#include <linux/numa_replication.h>
+ #include "internal.h"
+ #include "fd.h"
+ 
+@@ -2998,6 +2999,84 @@ static const struct file_operations proc_coredump_filter_operations = {
+ };
+ #endif
+ 
++#ifdef CONFIG_NUMA_REPL
++static ssize_t proc_numa_repl_read(struct file *file, char __user *buf,
++				   size_t count, loff_t *ppos)
++{
++	struct task_struct *task = get_proc_task(file_inode(file));
++	struct mm_struct *mm;
++	char buffer[4];
++	size_t len;
++	int ret = 0;
++
++	if (!task)
++		return -ESRCH;
++	mm = get_task_mm(task);
++	if (mm) {
++		len = snprintf(buffer, sizeof(buffer), "%d\n",
++			       mm_flags_test(MMF_NUMA_REPL, mm));
++		mmput(mm);
++		ret = simple_read_from_buffer(buf, count, ppos, buffer, len);
++	}
++	put_task_struct(task);
++	return ret;
++}
++
++static ssize_t proc_numa_repl_write(struct file *file, const char __user *buf,
++				    size_t count, loff_t *ppos)
++{
++	struct task_struct *task;
++	struct mm_struct *mm;
++	unsigned int val;
++	int ret;
++
++	ret = kstrtouint_from_user(buf, count, 0, &val);
++	if (ret < 0)
++		return ret;
++	if (val > 1)
++		return -EINVAL;
++	if (!repl_supported())
++		return -EOPNOTSUPP;
++
++	task = get_proc_task(file_inode(file));
++	if (!task)
++		return -ESRCH;
++	mm = get_task_mm(task);
++	if (!mm) {
++		put_task_struct(task);
++		return -ESRCH;
++	}
++
++	ret = count;
++	if (val)
++		mm_flags_set(MMF_NUMA_REPL, mm);
++	else if (repl_enabled(mm))
++		ret = -EPERM; /* one-way: no switching off */
++
++	mmput(mm);
++	put_task_struct(task);
++	return ret;
++}
++
++static const struct file_operations proc_numa_repl_operations = {
++	.read = proc_numa_repl_read,
++	.write = proc_numa_repl_write,
++	.llseek = generic_file_llseek,
++};
++
++static int proc_numa_repl_stat(struct seq_file *m, struct pid_namespace *ns,
++			       struct pid *pid, struct task_struct *task)
++{
++	struct mm_struct *mm = get_task_mm(task);
++
++	if (!mm)
++		return 0;
++	repl_stat_show(m, mm);
++	mmput(mm);
++	return 0;
++}
++#endif
++
+ #ifdef CONFIG_TASK_IO_ACCOUNTING
+ static int do_io_accounting(struct task_struct *task, struct seq_file *m, int whole)
+ {
+@@ -3362,6 +3441,10 @@ static const struct pid_entry tgid_base_stuff[] = {
+ #ifdef CONFIG_ELF_CORE
+ 	REG("coredump_filter", S_IRUGO|S_IWUSR, proc_coredump_filter_operations),
+ #endif
++#ifdef CONFIG_NUMA_REPL
++	REG("numa_repl", 0644, proc_numa_repl_operations),
++	ONE("numa_repl_stat", 0400, proc_numa_repl_stat),
++#endif
+ #ifdef CONFIG_TASK_IO_ACCOUNTING
+ 	ONE("io",	S_IRUSR, proc_tgid_io_accounting),
+ #endif
+diff --git a/include/linux/migrate_mode.h b/include/linux/migrate_mode.h
+index 05102d4d2490..22884bb388fa 100644
+--- a/include/linux/migrate_mode.h
++++ b/include/linux/migrate_mode.h
+@@ -21,6 +21,7 @@ enum migrate_reason {
+ 	MR_SYSCALL,		/* also applies to cpusets */
+ 	MR_MEMPOLICY_MBIND,
+ 	MR_NUMA_MISPLACED,
++	MR_NUMA_REPL_DEMOTION,	/* NUMA replication moving main, from reclaim */
+ 	MR_CONTIG_RANGE,
+ 	MR_LONGTERM_PIN,
+ 	MR_DEMOTION,
+diff --git a/include/linux/mm_types.h b/include/linux/mm_types.h
+index f3e5a2fadbe5..9db4cf296d73 100644
+--- a/include/linux/mm_types.h
++++ b/include/linux/mm_types.h
+@@ -1172,6 +1172,7 @@ typedef struct {
+ 
+ struct kioctx_table;
+ struct iommu_mm_data;
++struct mm_repl;
+ struct mm_struct {
+ 	struct {
+ 		/*
+@@ -1200,6 +1201,9 @@ struct mm_struct {
+ #endif
+ 		unsigned long task_size;	/* size of task vm space */
+ 		pgd_t * pgd;
++#ifdef CONFIG_NUMA_REPL
++		struct mm_repl *repl;
++#endif
+ 
+ #ifdef CONFIG_MEMBARRIER
+ 		/**
+@@ -1992,6 +1996,8 @@ enum {
+ #define MMF_TOPDOWN		31	/* mm searches top down by default */
+ #define MMF_TOPDOWN_MASK	BIT(MMF_TOPDOWN)
+ 
++#define MMF_NUMA_REPL		32	/* NUMA replication opted in, inherited on fork/exec */
++
+ #define MMF_INIT_LEGACY_MASK	(MMF_DUMP_FILTER_MASK |\
+ 				 MMF_DISABLE_THP_MASK | MMF_HAS_MDWE_MASK |\
+ 				 MMF_VM_MERGE_ANY_MASK | MMF_TOPDOWN_MASK)
+diff --git a/include/linux/numa_replication.h b/include/linux/numa_replication.h
+new file mode 100644
+index 000000000000..69ccb7ab0d83
+--- /dev/null
++++ b/include/linux/numa_replication.h
+@@ -0,0 +1,185 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_NUMA_REPLICATION_H
++#define _LINUX_NUMA_REPLICATION_H
++
++#include <linux/mm.h>
++
++#if MAX_NUMNODES < 16
++#define REPL_MAX_NODES MAX_NUMNODES
++#else
++#define REPL_MAX_NODES 16
++#endif
++
++/* what reclaim should move: main's folio to @nid */
++struct repl_move {
++	struct folio *main_folio;
++	int nid;
++	bool pressure;
++};
++
++struct mm_repl {
++	nodemask_t nodes;
++	pgd_t *pgds[REPL_MAX_NODES];
++	int main_nid;
++	unsigned long window; /* 512GB, 1 PGD */
++	bool degraded; /* locality lost: restore has work */
++
++	/* write unreplication: what copies cost, measured each tick */
++	atomic64_t cost_ns; /* coherence time this tick */
++	u64 cpu_ns; /* cpu time at the last tick */
++	long last; /* budget the last tick measured */
++
++	/* pages writes may share, held until the next retry */
++	long budget; /* REPL_HELD after a failed share, REPL_ALL every page */
++	atomic_long_t spent; /* pages shared since the last retry */
++	bool share_failed; /* the last tick found sharing did not pay */
++	unsigned int ticks; /* since the last retry */
++	long sample; /* pages a retry copied back out of every page shared */
++};
++
++#ifdef CONFIG_NUMA_REPL
++#define for_each_repl_pgd(mm, nid, pgd)                             \
++	for (nid = first_node((mm)->repl->nodes);                   \
++	     nid < MAX_NUMNODES && ((pgd) = (mm)->repl->pgds[nid]); \
++	     nid = next_node(nid, (mm)->repl->nodes))
++
++static inline bool repl_supported(void)
++{
++	return !pgtable_l5_enabled() && !boot_cpu_has(X86_FEATURE_PTI) &&
++	       nr_node_ids <= REPL_MAX_NODES;
++}
++
++static inline bool repl_enabled(struct mm_struct *mm)
++{
++	return mm_flags_test(MMF_NUMA_REPL, mm);
++}
++
++static inline bool repl_has_pgds(struct mm_struct *mm)
++{
++	return mm->repl != NULL;
++}
++
++static inline pgd_t *repl_get_numa_pgd(struct mm_struct *mm)
++{
++	pgd_t *pgd;
++
++	if (!repl_has_pgds(mm))
++		return mm->pgd;
++
++	pgd = mm->repl->pgds[numa_node_id()];
++	return pgd ? pgd : mm->pgd;
++}
++
++void repl_mm_init(struct mm_struct *mm);
++pgd_t *repl_pgds_alloc(struct mm_struct *mm);
++void repl_pgds_free(struct mm_struct *mm);
++void repl_p4ds_populate(struct mm_struct *mm, p4d_t *p4d, pud_t *pud,
++			unsigned long address);
++void repl_p4ds_clear(struct mm_struct *mm, p4d_t *p4d, unsigned long address);
++void repl_free_p4d_range(struct mmu_gather *tlb, unsigned long addr,
++			 unsigned long end, unsigned long floor,
++			 unsigned long ceiling);
++
++void repl_window_init(struct mm_struct *mm);
++void repl_window_refill(struct mm_struct *mm, unsigned long start,
++			unsigned long end);
++unsigned long repl_get_window_area(struct mm_struct *mm, unsigned long len);
++bool repl_mmap_eligible(struct mm_struct *mm, struct file *file,
++			unsigned long flags);
++bool repl_file_replicated(struct file *file, unsigned long flags);
++static inline bool addr_is_replicated(struct mm_struct *mm, unsigned long addr)
++{
++	return mm->repl && mm->repl->window &&
++	       addr - mm->repl->window < PGDIR_SIZE;
++}
++
++bool repl_zap_replicas(struct mmu_gather *tlb, struct vm_area_struct *vma,
++		       unsigned long addr, pte_t *mainp);
++void repl_migrate_start(struct vm_area_struct *vma, unsigned long addr,
++			pte_t *mainp);
++pte_t repl_migrate_done(struct vm_area_struct *vma, unsigned long addr,
++			pte_t pte, unsigned long old_pfn, bool writable);
++void repl_mkclean_main(struct vm_area_struct *vma, unsigned long addr,
++		       pte_t *mainp);
++
++bool repl_replicas_young(struct vm_area_struct *vma, unsigned long addr,
++			 pte_t *mainp, unsigned int nr);
++void repl_check_placement(struct vm_area_struct *vma, unsigned long addr,
++			  struct folio *folio, struct repl_move *repl_move);
++int repl_test_clear_replica_young(struct vm_area_struct *vma,
++				  unsigned long addr, struct folio *folio,
++				  struct repl_move *repl_move);
++bool repl_migrate_misplaced(struct folio *folio, struct repl_move *repl_move,
++			    bool keep);
++void repl_unmap_main(struct vm_area_struct *vma, unsigned long addr,
++		     pte_t *mainp);
++bool repl_unmap_replica(struct vm_area_struct *vma, unsigned long addr,
++			struct folio *folio);
++
++void repl_sync_folio(struct folio *folio);
++void repl_invalidate_folio(struct folio *folio);
++void repl_read_folio(struct folio *folio);
++
++vm_fault_t repl_handle_mm_fault(struct vm_area_struct *vma,
++				unsigned long address, unsigned int flags);
++
++struct seq_file;
++void repl_stat_show(struct seq_file *m, struct mm_struct *mm);
++#else
++/* clang-format off */
++static inline bool repl_supported(void) { return false; }
++static inline bool repl_enabled(struct mm_struct *mm) { return false; }
++static inline bool repl_has_pgds(struct mm_struct *mm) { return false; }
++static inline pgd_t *repl_get_numa_pgd(struct mm_struct *mm) { return mm->pgd; }
++
++static inline void repl_mm_init(struct mm_struct *mm) {}
++static inline pgd_t *repl_pgds_alloc(struct mm_struct *mm) { return NULL; }
++static inline void repl_pgds_free(struct mm_struct *mm) {}
++static inline void repl_p4ds_populate(struct mm_struct *mm, p4d_t *p4d, pud_t *pud,
++			unsigned long address) {}
++static inline void repl_p4ds_clear(struct mm_struct *mm, p4d_t *p4d, unsigned long address) {}
++static inline void repl_free_p4d_range(struct mmu_gather *tlb, unsigned long addr,
++			 unsigned long end, unsigned long floor,
++			 unsigned long ceiling) {}
++static inline void repl_window_init(struct mm_struct *mm) {}
++static inline void repl_window_refill(struct mm_struct *mm, unsigned long start,
++			unsigned long end) {}
++static inline bool repl_mmap_eligible(struct mm_struct *mm, struct file *file,
++			unsigned long flags) { return false; }
++static inline unsigned long repl_get_window_area(struct mm_struct *mm, unsigned long len) { return 0; }
++static inline bool repl_file_replicated(struct file *file, unsigned long flags) { return false; }
++static inline bool addr_is_replicated(struct mm_struct *mm, unsigned long addr) { return false; }
++
++static inline bool repl_zap_replicas(struct mmu_gather *tlb, struct vm_area_struct *vma,
++		       unsigned long addr, pte_t *mainp) { return false; }
++static inline void repl_migrate_start(struct vm_area_struct *vma, unsigned long addr,
++			 pte_t *mainp) {}
++static inline pte_t repl_migrate_done(struct vm_area_struct *vma,
++		unsigned long addr, pte_t pte, unsigned long old_pfn, bool writable) { return pte; }
++static inline void repl_mkclean_main(struct vm_area_struct *vma, unsigned long addr,
++		       pte_t *mainp) {}
++
++static inline bool repl_replicas_young(struct vm_area_struct *vma, unsigned long addr,
++			 pte_t *mainp, unsigned int nr) { return false; }
++static inline void repl_check_placement(struct vm_area_struct *vma, unsigned long addr,
++			  struct folio *folio, struct repl_move *repl_move) {}
++static inline int repl_test_clear_replica_young(struct vm_area_struct *vma,
++				  unsigned long addr, struct folio *folio,
++				  struct repl_move *repl_move) { return 0; }
++static inline bool repl_migrate_misplaced(struct folio *folio, struct repl_move *repl_move,
++			    bool keep) { return false; }
++static inline void repl_unmap_main(struct vm_area_struct *vma, unsigned long addr,
++		     pte_t *mainp) {}
++static inline bool repl_unmap_replica(struct vm_area_struct *vma, unsigned long addr,
++			struct folio *folio) { return false; }
++
++static inline void repl_sync_folio(struct folio *folio) {}
++static inline void repl_invalidate_folio(struct folio *folio) {}
++static inline void repl_read_folio(struct folio *folio) {}
++
++static inline vm_fault_t repl_handle_mm_fault(struct vm_area_struct *vma,
++				unsigned long address, unsigned int flags) { return 0; }
++/* clang-format on */
++#endif
++
++#endif /* _LINUX_NUMA_REPLICATION_H */
+diff --git a/include/linux/rmap.h b/include/linux/rmap.h
+index 0b332770abee..c55eaf21009c 100644
+--- a/include/linux/rmap.h
++++ b/include/linux/rmap.h
+@@ -842,8 +842,10 @@ static inline int folio_try_share_anon_rmap_pmd(struct folio *folio,
+ /*
+  * Called from mm/vmscan.c to handle paging out
+  */
+-int folio_referenced(struct folio *, int is_locked,
+-		struct mem_cgroup *memcg, vma_flags_t *vma_flags);
++struct repl_move;
++int folio_referenced(struct folio *folio, int is_locked,
++		     struct mem_cgroup *memcg, vma_flags_t *vma_flags,
++		     struct repl_move *repl_move);
+ 
+ void try_to_migrate(struct folio *folio, enum ttu_flags flags);
+ void try_to_unmap(struct folio *, enum ttu_flags flags);
+@@ -977,7 +979,9 @@ struct anon_vma *folio_lock_anon_vma_read(const struct folio *folio,
+ #define anon_vma_prepare(vma)	(0)
+ 
+ static inline int folio_referenced(struct folio *folio, int is_locked,
+-		struct mem_cgroup *memcg, vma_flags_t *vma_flags)
++				   struct mem_cgroup *memcg,
++				   vma_flags_t *vma_flags,
++				   int *repl_migrate_nid)
+ {
+ 	vma_flags_clear_all(vma_flags);
+ 	return 0;
+diff --git a/include/trace/events/migrate.h b/include/trace/events/migrate.h
+index 15ee2ef201b5..0e25fc149c6c 100644
+--- a/include/trace/events/migrate.h
++++ b/include/trace/events/migrate.h
+@@ -20,6 +20,7 @@
+ 	EM( MR_SYSCALL,		"syscall_or_cpuset")		\
+ 	EM( MR_MEMPOLICY_MBIND,	"mempolicy_mbind")		\
+ 	EM( MR_NUMA_MISPLACED,	"numa_misplaced")		\
++	EM(MR_NUMA_REPL_DEMOTION, "numa_repl_demotion")	\
+ 	EM( MR_CONTIG_RANGE,	"contig_range")			\
+ 	EM( MR_LONGTERM_PIN,	"longterm_pin")			\
+ 	EM( MR_DEMOTION,	"demotion")			\
+diff --git a/include/trace/events/numa_replication.h b/include/trace/events/numa_replication.h
+new file mode 100644
+index 000000000000..cf956c6c503c
+--- /dev/null
++++ b/include/trace/events/numa_replication.h
+@@ -0,0 +1,142 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#undef TRACE_SYSTEM
++#define TRACE_SYSTEM numa_replication
++
++#if !defined(_TRACE_NUMA_REPL_H) || defined(TRACE_HEADER_MULTI_READ)
++#define _TRACE_NUMA_REPL_H
++
++#include <linux/mm.h>
++#include <linux/tracepoint.h>
++
++#define repl_pfn_node(pfn) (pfn_valid(pfn) ? pfn_to_nid(pfn) : NUMA_NO_NODE)
++#define repl_pfn_dirty(pfn) \
++	(pfn_valid(pfn) && folio_test_dirty(page_folio(pfn_to_page(pfn))))
++
++/* clang-format off */
++DECLARE_EVENT_CLASS(repl,
++	TP_PROTO(int node, unsigned long addr, unsigned long pfn),
++	TP_ARGS(node, addr, pfn),
++	TP_STRUCT__entry(
++		__field(int, node)
++		__field(int, cpu_node)
++		__field(unsigned long, addr)
++		__field(unsigned long, pfn)
++		__field(int, pfn_node)
++		__field(bool, dirty)
++	),
++	TP_fast_assign(
++		__entry->node = node;
++		__entry->cpu_node = numa_node_id();
++		__entry->addr = addr;
++		__entry->pfn = pfn;
++		__entry->pfn_node = repl_pfn_node(pfn);
++		__entry->dirty = repl_pfn_dirty(pfn);
++	),
++	TP_printk("n%d %lx -> %lx(n%d)%s", __entry->node, __entry->addr,
++		  __entry->pfn, __entry->pfn_node,
++		  __entry->dirty ? " dirty" : "")
++);
++
++#define DEFINE_REPL_EVENT(name)						\
++DEFINE_EVENT(repl, name,						\
++	TP_PROTO(int node, unsigned long addr, unsigned long pfn),	\
++	TP_ARGS(node, addr, pfn))
++
++#define DEFINE_REPL_REMOTE_EVENT(name)					\
++DEFINE_EVENT_PRINT(repl, name,						\
++	TP_PROTO(int node, unsigned long addr, unsigned long pfn),	\
++	TP_ARGS(node, addr, pfn),					\
++	TP_printk("n%d %lx -> %lx(n%d)%s by n%d", __entry->node,	\
++		  __entry->addr, __entry->pfn, __entry->pfn_node,	\
++		  __entry->dirty ? " dirty" : "", __entry->cpu_node))
++
++DEFINE_REPL_EVENT(repl_install);
++DEFINE_REPL_EVENT(repl_share);
++DEFINE_REPL_EVENT(repl_refresh);
++DEFINE_REPL_EVENT(repl_write);
++DEFINE_REPL_REMOTE_EVENT(repl_main_fill);
++DEFINE_REPL_REMOTE_EVENT(repl_main_swapin);
++DEFINE_REPL_REMOTE_EVENT(repl_main_zap);
++DEFINE_REPL_REMOTE_EVENT(repl_invalidate);
++DEFINE_REPL_REMOTE_EVENT(repl_free);
++DEFINE_REPL_REMOTE_EVENT(repl_migrate_start);
++DEFINE_REPL_REMOTE_EVENT(repl_mkclean);
++DEFINE_REPL_REMOTE_EVENT(repl_sync);
++DEFINE_REPL_REMOTE_EVENT(repl_wrprotect);
++DEFINE_REPL_REMOTE_EVENT(repl_written);
++DEFINE_REPL_REMOTE_EVENT(repl_referenced);
++DEFINE_REPL_REMOTE_EVENT(repl_unmap_main);
++DEFINE_REPL_REMOTE_EVENT(repl_unmap_replica);
++DEFINE_REPL_REMOTE_EVENT(repl_unshare);
++DEFINE_REPL_REMOTE_EVENT(repl_unreplicate);
++
++DECLARE_EVENT_CLASS(repl_move,
++	TP_PROTO(unsigned long addr, unsigned long src, unsigned long dst),
++	TP_ARGS(addr, src, dst),
++	TP_STRUCT__entry(
++		__field(int, cpu_node)
++		__field(unsigned long, addr)
++		__field(unsigned long, src)
++		__field(int, src_node)
++		__field(unsigned long, dst)
++		__field(int, dst_node)
++		__field(bool, dirty)
++	),
++	TP_fast_assign(
++		__entry->cpu_node = numa_node_id();
++		__entry->addr = addr;
++		__entry->src = src;
++		__entry->src_node = repl_pfn_node(src);
++		__entry->dst = dst;
++		__entry->dst_node = repl_pfn_node(dst);
++		__entry->dirty = repl_pfn_dirty(dst);
++	),
++	TP_printk("n%d %lx %lx(n%d) -> %lx(n%d)%s", __entry->cpu_node,
++		  __entry->addr, __entry->src, __entry->src_node,
++		  __entry->dst, __entry->dst_node,
++		  __entry->dirty ? " dirty" : "")
++);
++
++DEFINE_EVENT(repl_move, repl_copy,
++	TP_PROTO(unsigned long addr, unsigned long src, unsigned long dst),
++	TP_ARGS(addr, src, dst));
++DEFINE_EVENT(repl_move, repl_migrate_done,
++	TP_PROTO(unsigned long addr, unsigned long src, unsigned long dst),
++	TP_ARGS(addr, src, dst));
++
++TRACE_EVENT(repl_restore,
++	TP_PROTO(int node, unsigned long rss),
++	TP_ARGS(node, rss),
++	TP_STRUCT__entry(
++		__field(int, node)
++		__field(unsigned long, rss)
++	),
++	TP_fast_assign(
++		__entry->node = node;
++		__entry->rss = rss;
++	),
++	TP_printk("n%d rss %lu", __entry->node, __entry->rss)
++);
++
++TRACE_EVENT(repl_cost,
++	TP_PROTO(unsigned int cost, long spent, long budget),
++	TP_ARGS(cost, spent, budget),
++	TP_STRUCT__entry(
++		__field(unsigned int, cost)
++		__field(long, spent)
++		__field(long, budget)
++	),
++	TP_fast_assign(
++		__entry->cost = cost;
++		__entry->spent = spent;
++		__entry->budget = budget;
++	),
++	TP_printk("cost %u%% write budget %ld/%ld", __entry->cost,
++		  __entry->spent, __entry->budget)
++);
++
++/* clang-format on */
++
++#endif
++
++#include <trace/define_trace.h>
+diff --git a/include/uapi/asm-generic/mman-common.h b/include/uapi/asm-generic/mman-common.h
+index ef1c27fa3c57..00fbc9134db6 100644
+--- a/include/uapi/asm-generic/mman-common.h
++++ b/include/uapi/asm-generic/mman-common.h
+@@ -29,6 +29,7 @@
+ #define MAP_HUGETLB		0x040000	/* create a huge page mapping */
+ #define MAP_SYNC		0x080000 /* perform synchronous page faults for the mapping */
+ #define MAP_FIXED_NOREPLACE	0x100000	/* MAP_FIXED which doesn't unmap underlying mapping */
++#define MAP_REPL		0x200000	/* place in the NUMA replication window */
+ 
+ #define MAP_UNINITIALIZED 0x4000000	/* For anonymous mmap, memory could be
+ 					 * uninitialized */
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 33760ece3bb3..60c46182ea8c 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -112,6 +112,7 @@
+ #include <linux/unwind_deferred.h>
+ #include <linux/pgalloc.h>
+ #include <linux/uaccess.h>
++#include <linux/numa_replication.h>
+ 
+ #include <asm/mmu_context.h>
+ #include <asm/cacheflush.h>
+@@ -580,7 +581,10 @@ void dup_mm_exe_file(struct mm_struct *mm, struct mm_struct *oldmm)
+ #ifdef CONFIG_MMU
+ static inline int mm_alloc_pgd(struct mm_struct *mm)
+ {
+-	mm->pgd = pgd_alloc(mm);
++	if (repl_enabled(mm))
++		mm->pgd = repl_pgds_alloc(mm);
++	else
++		mm->pgd = pgd_alloc(mm);
+ 	if (unlikely(!mm->pgd))
+ 		return -ENOMEM;
+ 	return 0;
+@@ -588,7 +592,10 @@ static inline int mm_alloc_pgd(struct mm_struct *mm)
+ 
+ static inline void mm_free_pgd(struct mm_struct *mm)
+ {
+-	pgd_free(mm, mm->pgd);
++	if (repl_has_pgds(mm))
++		repl_pgds_free(mm);
++	else
++		pgd_free(mm, mm->pgd);
+ }
+ #else
+ #define mm_alloc_pgd(mm)	(0)
+@@ -1117,6 +1124,7 @@ static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p)
+ 	mm_init_uprobes_state(mm);
+ 	hugetlb_count_init(mm);
+ 	futex_mm_init(mm);
++	repl_mm_init(mm);
+ 
+ 	mm_flags_clear_all(mm);
+ 	if (current->mm) {
+@@ -1124,6 +1132,8 @@ static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p)
+ 
+ 		__mm_flags_overwrite_word(mm, mmf_init_legacy_flags(flags));
+ 		mm->def_flags = current->mm->def_flags & VM_INIT_DEF_MASK;
++		if (repl_enabled(current->mm))
++			mm_flags_set(MMF_NUMA_REPL, mm);
+ 	} else {
+ 		__mm_flags_overwrite_word(mm, coredump_filter);
+ 		mm->def_flags = 0;
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 0f2364479f9d..957763fa9e8f 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -52,6 +52,7 @@
+ #include <linux/ratelimit.h>
+ #include <linux/task_work.h>
+ #include <linux/rbtree_augmented.h>
++#include <linux/numa_replication.h>
+ 
+ #include <asm/switch_to.h>
+ 
+@@ -4416,6 +4417,8 @@ static void task_numa_work(struct callback_head *work)
+ 	}
+ 
+ 	for (; vma; vma = vma_next(&vmi)) {
++		if (addr_is_replicated(mm, vma->vm_start))
++			continue;
+ 		if (!vma_migratable(vma) || !vma_policy_mof(vma) ||
+ 			is_vm_hugetlb_page(vma) || (vma->vm_flags & VM_MIXEDMAP)) {
+ 			trace_sched_skip_vma_numa(mm, vma, NUMAB_SKIP_UNSUITABLE);
+diff --git a/mm/Kconfig b/mm/Kconfig
+index 604c58199acb..dca873d61581 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -681,6 +681,22 @@ config NUMA_MIGRATION
+ 	  and mbind(). Selecting this option also enables support for page
+ 	  demotion for memory tiering.
+ 
++config NUMA_FILE_PROBE
++	bool "NUMA file mapping probe"
++	depends on NUMA && MMU && DEBUG_FS
++	help
++	  debugfs numa_file_probe: per file mapping of one process, pages
++	  touched and written since the last read.
++
++config NUMA_REPL
++	bool "NUMA replication"
++	depends on X86_64 && NUMA && MMU
++	help
++	  Replicate memory on every NUMA node for processes that opt in via
++	  /proc/<pid>/numa_repl. Each node gets its own top-level page table;
++	  mappings placed with mmap(MAP_REPL) in a reserved 512 GB window
++	  are replicated. Requires 4-level paging and no page table isolation.
++
+ config MIGRATION
+ 	bool
+ 	depends on MMU
+diff --git a/mm/Makefile b/mm/Makefile
+index e7245cb88c66..4531ca4fa483 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -148,3 +148,5 @@ obj-$(CONFIG_EXECMEM) += execmem.o
+ obj-$(CONFIG_TMPFS_QUOTA) += shmem_quota.o
+ obj-$(CONFIG_LAZY_MMU_MODE_KUNIT_TEST) += tests/lazy_mmu_mode_kunit.o
+ obj-$(CONFIG_MEM_ALLOC_PROFILING) += alloc_tag.o
++obj-$(CONFIG_NUMA_REPL) += numa_replication.o
++obj-$(CONFIG_NUMA_FILE_PROBE) += numa_file_probe.o
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 00fd89cf6f55..bed8cdae2049 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -49,6 +49,7 @@
+ #include <linux/sched/mm.h>
+ #include <linux/sysctl.h>
+ #include <linux/pgalloc.h>
++#include <linux/numa_replication.h>
+ 
+ #include <asm/tlbflush.h>
+ #include "internal.h"
+@@ -2869,8 +2870,10 @@ ssize_t filemap_read(struct kiocb *iocb, struct iov_iter *iter,
+ 			 * virtual addresses, take care of potential aliasing
+ 			 * before reading the folio on the kernel side.
+ 			 */
+-			if (writably_mapped)
++			if (writably_mapped) {
+ 				flush_dcache_folio(folio);
++				repl_read_folio(folio);
++			}
+ 
+ 			copied = copy_folio_to_iter(folio, offset, bytes, iter);
+ 
+@@ -3136,8 +3139,10 @@ ssize_t filemap_splice_read(struct file *in, loff_t *ppos,
+ 			 * virtual addresses, take care of potential aliasing
+ 			 * before reading the folio on the kernel side.
+ 			 */
+-			if (writably_mapped)
++			if (writably_mapped) {
+ 				flush_dcache_folio(folio);
++				repl_read_folio(folio);
++			}
+ 
+ 			n = min_t(loff_t, len, isize - *ppos);
+ 			n = splice_folio_into_pipe(pipe, folio, *ppos, n);
+@@ -4382,6 +4387,7 @@ ssize_t generic_perform_write(struct kiocb *iocb, struct iov_iter *i)
+ 
+ 		if (mapping_writably_mapped(mapping))
+ 			flush_dcache_folio(folio);
++		repl_sync_folio(folio);
+ 
+ 		/*
+ 		 * Faults here on mmap()s can recurse into arbitrary
+@@ -4391,6 +4397,7 @@ ssize_t generic_perform_write(struct kiocb *iocb, struct iov_iter *i)
+ 		 */
+ 		copied = copy_folio_from_iter_atomic(folio, offset, bytes, i);
+ 		flush_dcache_folio(folio);
++		repl_invalidate_folio(folio);
+ 
+ 		status = a_ops->write_end(iocb, mapping, pos, bytes, copied,
+ 						folio, fsdata);
+diff --git a/mm/internal.h b/mm/internal.h
+index 38b1165212c9..70be86404dc5 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -18,6 +18,7 @@
+ #include <linux/swap.h>
+ #include <linux/leafops.h>
+ #include <linux/tracepoint-defs.h>
++#include <linux/numa_replication.h>
+ 
+ /* Internal core VMA manipulation functions. */
+ #include "vma.h"
+@@ -579,6 +580,16 @@ bool __folio_end_writeback(struct folio *folio);
+ void deactivate_file_folio(struct folio *folio);
+ void folio_activate(struct folio *folio);
+ 
++vm_fault_t do_pte_missing(struct vm_fault *vmf);
++vm_fault_t do_page_mkwrite(struct vm_fault *vmf, struct folio *folio);
++vm_fault_t fault_dirty_shared_page(struct vm_fault *vmf);
++vm_fault_t vmf_can_call_fault(const struct vm_fault *vmf);
++gfp_t __get_fault_gfp_mask(struct vm_area_struct *vma);
++
++void free_p4d_range(struct mmu_gather *tlb, pgd_t *pgd,
++				unsigned long addr, unsigned long end,
++				unsigned long floor, unsigned long ceiling);
++
+ void free_pgtables(struct mmu_gather *tlb, struct unmap_desc *desc);
+ 
+ void pmd_install(struct mm_struct *mm, pmd_t *pmd, pgtable_t *pte);
+@@ -1068,7 +1079,8 @@ static inline unsigned long vma_filebacked_address(const struct vm_area_struct *
+ static inline unsigned long vma_anon_address(const struct vm_area_struct *vma,
+ 		pgoff_t pgoff_anon, unsigned long nr_pages)
+ {
+-	VM_WARN_ON_ONCE(!vma_is_cow_mapping(vma));
++	VM_WARN_ON_ONCE(!vma_is_cow_mapping(vma) &&
++			!addr_is_replicated(vma->vm_mm, vma->vm_start));
+ 
+ 	return __vma_address(vma, pgoff_anon, vma_start_anon_pgoff(vma), nr_pages);
+ }
+diff --git a/mm/ksm.c b/mm/ksm.c
+index 49d48d1e0998..e5ecb4f47c9d 100644
+--- a/mm/ksm.c
++++ b/mm/ksm.c
+@@ -2686,7 +2686,8 @@ static struct ksm_rmap_item *scan_get_next_rmap_item(struct page **page)
+ 		goto no_vmas;
+ 
+ 	for_each_vma(vmi, vma) {
+-		if (!(vma->vm_flags & VM_MERGEABLE))
++		if (!(vma->vm_flags & VM_MERGEABLE) ||
++		    addr_is_replicated(mm, vma->vm_start))
+ 			continue;
+ 		if (ksm_scan.address < vma->vm_start)
+ 			ksm_scan.address = vma->vm_start;
+diff --git a/mm/memory.c b/mm/memory.c
+index 8b0c2c735d3d..090cb2283a9d 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -78,6 +78,7 @@
+ #include <linux/sched/sysctl.h>
+ #include <linux/pgalloc.h>
+ #include <linux/uaccess.h>
++#include <linux/numa_replication.h>
+ 
+ #include <trace/events/kmem.h>
+ 
+@@ -245,12 +246,15 @@ static inline void free_pud_range(struct mmu_gather *tlb, p4d_t *p4d,
+ 		return;
+ 
+ 	pud = pud_offset(p4d, start);
+-	p4d_clear(p4d);
++	if (repl_has_pgds(tlb->mm))
++		repl_p4ds_clear(tlb->mm, p4d, start);
++	else
++		p4d_clear(p4d);
+ 	pud_free_tlb(tlb, pud, start);
+ 	mm_dec_nr_puds(tlb->mm);
+ }
+ 
+-static inline void free_p4d_range(struct mmu_gather *tlb, pgd_t *pgd,
++void free_p4d_range(struct mmu_gather *tlb, pgd_t *pgd,
+ 				unsigned long addr, unsigned long end,
+ 				unsigned long floor, unsigned long ceiling)
+ {
+@@ -353,7 +357,10 @@ void free_pgd_range(struct mmu_gather *tlb,
+ 		next = pgd_addr_end(addr, end);
+ 		if (pgd_none_or_clear_bad(pgd))
+ 			continue;
+-		free_p4d_range(tlb, pgd, addr, next, floor, ceiling);
++		if (repl_has_pgds(tlb->mm) && addr_is_replicated(tlb->mm, addr))
++			repl_free_p4d_range(tlb, addr, next, floor, ceiling);
++		else
++			free_p4d_range(tlb, pgd, addr, next, floor, ceiling);
+ 	} while (pgd++, addr = next, addr != end);
+ }
+ 
+@@ -1959,6 +1966,12 @@ static inline int do_zap_pte_range(struct mmu_gather *tlb,
+ 		addr += nr * PAGE_SIZE;
+ 	}
+ 
++	if (addr_is_replicated(tlb->mm, addr)) {
++		max_nr = 1;	/* replicas are zapped one address at a time */
++		if (repl_zap_replicas(tlb, vma, addr, pte))
++			*force_flush = *force_break = true;
++	}
++
+ 	if (pte_present(ptent))
+ 		nr += zap_present_ptes(tlb, vma, pte, ptent, max_nr, addr,
+ 				       details, rss, force_flush, force_break,
+@@ -3782,7 +3795,7 @@ static inline int __wp_page_copy_user(struct page *dst, struct page *src,
+ 	return ret;
+ }
+ 
+-static gfp_t __get_fault_gfp_mask(struct vm_area_struct *vma)
++gfp_t __get_fault_gfp_mask(struct vm_area_struct *vma)
+ {
+ 	struct file *vm_file = vma->vm_file;
+ 
+@@ -3802,7 +3815,7 @@ static gfp_t __get_fault_gfp_mask(struct vm_area_struct *vma)
+  *
+  * We do this without the lock held, so that it can sleep if it needs to.
+  */
+-static vm_fault_t do_page_mkwrite(struct vm_fault *vmf, struct folio *folio)
++vm_fault_t do_page_mkwrite(struct vm_fault *vmf, struct folio *folio)
+ {
+ 	vm_fault_t ret;
+ 	unsigned int old_flags = vmf->flags;
+@@ -3835,7 +3848,7 @@ static vm_fault_t do_page_mkwrite(struct vm_fault *vmf, struct folio *folio)
+  *
+  * The function expects the page to be locked and unlocks it.
+  */
+-static vm_fault_t fault_dirty_shared_page(struct vm_fault *vmf)
++vm_fault_t fault_dirty_shared_page(struct vm_fault *vmf)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	struct address_space *mapping;
+@@ -3922,7 +3935,7 @@ static inline void wp_page_reuse(struct vm_fault *vmf, struct folio *folio)
+  * vm_ops that have a ->map_pages have been audited and don't need
+  * the mmap_lock to be held.
+  */
+-static inline vm_fault_t vmf_can_call_fault(const struct vm_fault *vmf)
++vm_fault_t vmf_can_call_fault(const struct vm_fault *vmf)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+ 
+@@ -4692,7 +4705,7 @@ static vm_fault_t pte_marker_clear(struct vm_fault *vmf)
+ 	return 0;
+ }
+ 
+-static vm_fault_t do_pte_missing(struct vm_fault *vmf)
++vm_fault_t do_pte_missing(struct vm_fault *vmf)
+ {
+ 	if (vma_is_anonymous(vmf->vma))
+ 		return do_anonymous_page(vmf);
+@@ -6872,6 +6885,8 @@ vm_fault_t handle_mm_fault(struct vm_area_struct *vma, unsigned long address,
+ 
+ 	if (unlikely(is_vm_hugetlb_page(vma)))
+ 		ret = hugetlb_fault(vma->vm_mm, vma, address, flags);
++	else if (addr_is_replicated(vma->vm_mm, address))
++		ret = repl_handle_mm_fault(vma, address, flags);
+ 	else
+ 		ret = __handle_mm_fault(vma, address, flags);
+ 
+@@ -6943,7 +6958,10 @@ int __pud_alloc(struct mm_struct *mm, p4d_t *p4d, unsigned long address)
+ 	if (!p4d_present(*p4d)) {
+ 		mm_inc_nr_puds(mm);
+ 		smp_wmb(); /* See comment in pmd_install() */
+-		p4d_populate(mm, p4d, new);
++		if (repl_has_pgds(mm))
++			repl_p4ds_populate(mm, p4d, new, address);
++		else
++			p4d_populate(mm, p4d, new);
+ 	} else	/* Another has populated it */
+ 		pud_free(mm, new);
+ 	spin_unlock(&mm->page_table_lock);
+diff --git a/mm/migrate.c b/mm/migrate.c
+index 15b45832bcfa..ea556591aebb 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -43,6 +43,7 @@
+ #include <linux/sched/sysctl.h>
+ #include <linux/memory-tiers.h>
+ #include <linux/pagewalk.h>
++#include <linux/numa_replication.h>
+ 
+ #include <asm/tlbflush.h>
+ 
+@@ -406,6 +407,11 @@ static bool remove_migration_pte(struct folio *folio,
+ 		if (pte_swp_uffd(old_pte) && userfaultfd_rwp(vma))
+ 			pte = pte_modify(pte, PAGE_NONE);
+ 
++		if (addr_is_replicated(vma->vm_mm, pvmw.address))
++			pte = repl_migrate_done(
++				vma, pvmw.address, pte, softleaf_to_pfn(entry),
++				softleaf_is_migration_write(entry));
++
+ 		if (folio_test_anon(folio) && !softleaf_is_migration_read(entry))
+ 			rmap_flags |= RMAP_EXCLUSIVE;
+ 
+@@ -1200,9 +1206,11 @@ static void migrate_folio_undo_dst(struct folio *dst, bool locked,
+ static void migrate_folio_done(struct folio *src,
+ 			       enum migrate_reason reason)
+ {
+-	if (likely(!page_has_movable_ops(&src->page)) && reason != MR_DEMOTION)
+-		mod_node_page_state(folio_pgdat(src), NR_ISOLATED_ANON +
+-				    folio_is_file_lru(src), -folio_nr_pages(src));
++	if (likely(!page_has_movable_ops(&src->page)) &&
++	    reason != MR_DEMOTION && reason != MR_NUMA_REPL_DEMOTION)
++		mod_node_page_state(folio_pgdat(src),
++				    NR_ISOLATED_ANON + folio_is_file_lru(src),
++				    -folio_nr_pages(src));
+ 
+ 	if (reason != MR_MEMORY_FAILURE)
+ 		/* We release the page in page_handle_poison. */
+@@ -1825,7 +1833,8 @@ static int migrate_pages_batch(struct list_head *from,
+ 	int rc, rc_saved = 0, nr_pages;
+ 	LIST_HEAD(unmap_folios);
+ 	LIST_HEAD(dst_folios);
+-	bool nosplit = (reason == MR_NUMA_MISPLACED);
++	bool nosplit = (reason == MR_NUMA_MISPLACED ||
++			reason == MR_NUMA_REPL_DEMOTION);
+ 
+ 	VM_WARN_ON_ONCE(mode != MIGRATE_ASYNC &&
+ 			!list_empty(from) && !list_is_singular(from));
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 4bf26b0f1e6e..6dd8a8ecd2fe 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -48,6 +48,7 @@
+ #include <linux/sched/mm.h>
+ #include <linux/ksm.h>
+ #include <linux/memfd.h>
++#include <linux/numa_replication.h>
+ 
+ #include <linux/uaccess.h>
+ #include <asm/cacheflush.h>
+@@ -373,6 +374,19 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+ 	if (!len)
+ 		return -ENOMEM;
+ 
++	if (repl_mmap_eligible(mm, file, flags)) {
++		unsigned long repl_addr = repl_get_window_area(mm, len);
++
++		if (repl_addr) {
++			addr = repl_addr;
++			flags |= MAP_FIXED;
++			vma_flags_set(&vma_flags, VMA_DONTCOPY_BIT);
++			vma_flags_set(&vma_flags, VMA_NOHUGEPAGE_BIT);
++		}
++	}
++	if (file && repl_file_replicated(file, flags))
++		return -EBUSY;
++
+ 	/* offset overflow? */
+ 	if ((pgoff + (len >> PAGE_SHIFT)) < pgoff)
+ 		return -EOVERFLOW;
+diff --git a/mm/mremap.c b/mm/mremap.c
+index 444f37d7cd28..de6e7ec96246 100644
+--- a/mm/mremap.c
++++ b/mm/mremap.c
+@@ -26,6 +26,7 @@
+ #include <linux/userfaultfd_k.h>
+ #include <linux/mempolicy.h>
+ #include <linux/pgalloc.h>
++#include <linux/numa_replication.h>
+ 
+ #include <asm/cacheflush.h>
+ #include <asm/tlb.h>
+@@ -1891,6 +1892,10 @@ static unsigned long check_mremap_params(struct vma_remap_struct *vrm)
+ 	if (offset_in_page(addr))
+ 		return -EINVAL;
+ 
++	/* mappings in the replication window cannot be mremap'd */
++	if (addr_is_replicated(current->mm, addr))
++		return -EFAULT;
++
+ 	/*
+ 	 * We allow a zero old-len as a special case
+ 	 * for DOS-emu "duplicate shm area" thing. But
+diff --git a/mm/numa_file_probe.c b/mm/numa_file_probe.c
+new file mode 100644
+index 000000000000..29f5634f91ce
+--- /dev/null
++++ b/mm/numa_file_probe.c
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Per file mapping of one process: pages touched and written since the last
++ * read, resident pages. Each read of sample is one pass.
++ *
++ *   echo PID > /sys/kernel/debug/numa_file_probe/pid
++ *   cat /sys/kernel/debug/numa_file_probe/sample
++ */
++#include <linux/debugfs.h>
++#include <linux/mm.h>
++#include <linux/pagewalk.h>
++#include <linux/sched/mm.h>
++#include <linux/seq_file.h>
++
++struct fprobe_count {
++	unsigned long young, dirty, present;
++};
++
++static u32 fprobe_pid;
++
++static int fprobe_pte(pte_t *ptep, unsigned long addr, unsigned long next,
++		      struct mm_walk *walk)
++{
++	struct vm_area_struct *vma = walk->vma;
++	struct fprobe_count *c = walk->private;
++	pte_t pte = ptep_get(ptep);
++	struct folio *folio;
++
++	if (!pte_present(pte))
++		return 0;
++	folio = vm_normal_folio(vma, addr, pte);
++	/* private copies are not the file */
++	if (!folio || folio_test_anon(folio))
++		return 0;
++
++	c->present++;
++	if (ptep_test_and_clear_young(vma, addr, ptep))
++		c->young++;
++	if (pte_dirty(pte)) {
++		/* the folio keeps the dirty state, as zap does */
++		folio_mark_dirty(folio);
++		pte = ptep_modify_prot_start(vma, addr, ptep);
++		ptep_modify_prot_commit(vma, addr, ptep, pte, pte_mkclean(pte));
++		c->dirty++;
++	}
++	return 0;
++}
++
++static const struct mm_walk_ops fprobe_walk_ops = {
++	.pte_entry = fprobe_pte,
++	.walk_lock = PGWALK_RDLOCK,
++};
++
++static void fprobe_show_vma(struct seq_file *s, struct vm_area_struct *vma)
++{
++	struct fprobe_count c = {};
++
++	walk_page_vma(vma, &fprobe_walk_ops, &c);
++	if (!c.present)
++		return;
++
++	seq_printf(s, "%lx %lx %lu %lu %lu ", vma->vm_start, vma->vm_end,
++		   c.young, c.dirty, c.present);
++	seq_file_path(s, vma->vm_file, "\n");
++	seq_putc(s, '\n');
++}
++
++static int fprobe_sample_show(struct seq_file *s, void *unused)
++{
++	struct task_struct *task;
++	struct vm_area_struct *vma;
++	struct mm_struct *mm;
++	struct vma_iterator vmi;
++
++	task = find_get_task_by_vpid(READ_ONCE(fprobe_pid));
++	if (!task)
++		return -ESRCH;
++	mm = get_task_mm(task);
++	put_task_struct(task);
++	if (!mm)
++		return -ESRCH;
++
++	mmap_read_lock(mm);
++	vma_iter_init(&vmi, mm, 0);
++	for_each_vma(vmi, vma) {
++		if (vma->vm_file)
++			fprobe_show_vma(s, vma);
++		cond_resched();
++	}
++	mmap_read_unlock(mm);
++	mmput(mm);
++	return 0;
++}
++
++/* a retried show would run a second pass: one big buffer up front */
++static int fprobe_sample_open(struct inode *inode, struct file *file)
++{
++	return single_open_size(file, fprobe_sample_show, NULL, SZ_1M);
++}
++
++static const struct file_operations fprobe_sample_fops = {
++	.owner = THIS_MODULE,
++	.open = fprobe_sample_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int __init fprobe_init(void)
++{
++	struct dentry *dir = debugfs_create_dir("numa_file_probe", NULL);
++
++	debugfs_create_u32("pid", 0600, dir, &fprobe_pid);
++	debugfs_create_file("sample", 0400, dir, NULL, &fprobe_sample_fops);
++	return 0;
++}
++late_initcall(fprobe_init);
+diff --git a/mm/numa_replication.c b/mm/numa_replication.c
+new file mode 100644
+index 000000000000..5cb8a2e4d3c2
+--- /dev/null
++++ b/mm/numa_replication.c
+@@ -0,0 +1,2025 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#define pr_fmt(fmt) "numa_repl: " fmt
++
++#include <linux/numa_replication.h>
++#include <linux/mempolicy.h>
++#include <linux/mman.h>
++#include <linux/seq_file.h>
++#include <linux/migrate.h>
++#include <linux/kthread.h>
++#include <linux/sched/cputime.h>
++
++#include <asm/pgalloc.h>
++#include <asm/tlb.h>
++
++#include "internal.h"
++
++#define CREATE_TRACE_POINTS
++#include <trace/events/numa_replication.h>
++
++struct repl_stat {
++	unsigned long w, r, s, dirty, young, local, shared;
++};
++
++struct repl_stats {
++	struct repl_stat node[REPL_MAX_NODES];
++	unsigned long main_on[REPL_MAX_NODES], pages[REPL_MAX_NODES];
++	unsigned long orders[NR_PAGE_ORDERS];
++};
++
++static struct mempolicy repl_preferred_policy[REPL_MAX_NODES];
++static struct mempolicy repl_bind_policy[REPL_MAX_NODES];
++
++/* mains to move, and how many pages more the budget allows */
++struct repl_mains {
++	struct list_head list;
++	long budget;
++};
++
++enum {
++	REPL_MAIN_BOUND,
++	REPL_MAIN_FIRST_TOUCH,
++	REPL_MAIN_INTERLEAVE,
++	REPL_MAIN_DYNAMIC
++};
++static const char *const repl_main_names[] = { "bound", "first_touch",
++					       "interleave", "dynamic" };
++static int repl_main_placement = REPL_MAIN_BOUND;
++static unsigned int repl_restore_interval = 1;
++static unsigned int repl_free_percent = 10;
++
++static bool repl_write_unreplication;
++/* replicate the page tables only: every node maps main */
++static bool repl_pgtable_only;
++/* percent: how much longer a read takes once its page is shared */
++static unsigned int repl_read_penalty = 100;
++static unsigned int repl_write_retry_interval = 60;
++
++static char repl_files[8][128];
++static DEFINE_MUTEX(repl_files_lock);
++
++static struct mempolicy *repl_push_alloc_node(int nid, unsigned short mode)
++{
++	struct mempolicy *old;
++
++	task_lock(current);
++	old = current->mempolicy;
++	current->mempolicy = mode == MPOL_BIND ? &repl_bind_policy[nid] :
++						 &repl_preferred_policy[nid];
++	task_unlock(current);
++	return old;
++}
++
++static void repl_pop_alloc_node(struct mempolicy *old)
++{
++	task_lock(current);
++	current->mempolicy = old;
++	task_unlock(current);
++}
++
++void repl_mm_init(struct mm_struct *mm)
++{
++	mm->repl = NULL;
++}
++
++pgd_t *repl_pgds_alloc(struct mm_struct *mm)
++{
++	unsigned int nid;
++	int main_nid;
++	struct mempolicy *mempolicy;
++
++	mm->repl = kzalloc_obj(struct mm_repl, GFP_KERNEL_ACCOUNT);
++	if (!mm->repl)
++		return NULL;
++
++	for_each_online_node(nid) {
++		mempolicy = repl_push_alloc_node(nid, MPOL_PREFERRED);
++		mm->repl->pgds[nid] = pgd_alloc(mm);
++		repl_pop_alloc_node(mempolicy);
++		if (unlikely(!mm->repl->pgds[nid])) {
++			repl_pgds_free(mm);
++			return NULL;
++		}
++		node_set(nid, mm->repl->nodes);
++	}
++
++	main_nid = numa_node_id();
++	mm->repl->main_nid = main_nid;
++
++	return mm->repl->pgds[main_nid];
++}
++
++void repl_pgds_free(struct mm_struct *mm)
++{
++	int i, nid;
++	pgd_t *repl_pgd;
++
++	for_each_repl_pgd(mm, nid, repl_pgd) {
++		if (IS_ENABLED(CONFIG_DEBUG_VM))
++			for (i = 0; i < KERNEL_PGD_BOUNDARY; i++)
++				VM_WARN_ON_ONCE(pgd_val(repl_pgd[i]));
++		pgd_free(mm, repl_pgd);
++	}
++	kfree(mm->repl);
++	mm->repl = NULL;
++}
++
++void repl_p4ds_populate(struct mm_struct *mm, p4d_t *p4d, pud_t *pud,
++			unsigned long address)
++{
++	int nid;
++	pgd_t *repl_pgd;
++	p4d_t *repl_p4d;
++
++	if (addr_is_replicated(mm, address)) {
++		p4d_populate(mm, p4d, pud);
++		return;
++	}
++
++	for_each_repl_pgd(mm, nid, repl_pgd) {
++		repl_p4d =
++			p4d_offset(pgd_offset_pgd(repl_pgd, address), address);
++		p4d_populate(mm, repl_p4d, pud);
++	}
++}
++
++void repl_p4ds_clear(struct mm_struct *mm, p4d_t *p4d, unsigned long address)
++{
++	int nid;
++	pgd_t *repl_pgd;
++	p4d_t *repl_p4d;
++
++	if (addr_is_replicated(mm, address)) {
++		p4d_clear(p4d);
++		return;
++	}
++
++	for_each_repl_pgd(mm, nid, repl_pgd) {
++		repl_p4d =
++			p4d_offset(pgd_offset_pgd(repl_pgd, address), address);
++		p4d_clear(repl_p4d);
++	}
++}
++
++void repl_free_p4d_range(struct mmu_gather *tlb, unsigned long addr,
++			 unsigned long end, unsigned long floor,
++			 unsigned long ceiling)
++{
++	int nid;
++	pgd_t *repl_pgd;
++
++	for_each_repl_pgd(tlb->mm, nid, repl_pgd)
++		free_p4d_range(tlb, pgd_offset_pgd(repl_pgd, addr), addr, end,
++			       floor, ceiling);
++}
++
++static const char *repl_window_name(struct vm_area_struct *vma)
++{
++	return "[repl]";
++}
++
++static const struct vm_operations_struct repl_window_ops = {
++	.name = repl_window_name,
++};
++
++static bool repl_placeholder_insert(struct mm_struct *mm, unsigned long start,
++				    unsigned long end)
++{
++	struct vm_area_struct *vma = vm_area_alloc(mm);
++
++	if (!vma)
++		return false;
++	vma->vm_start = start;
++	vma->vm_end = end;
++	vma->vm_ops = &repl_window_ops;
++	vm_flags_init(vma, VM_DONTEXPAND | VM_DONTCOPY | VM_NORESERVE);
++	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
++	if (insert_vm_struct(mm, vma)) {
++		vm_area_free(vma);
++		return false;
++	}
++	vm_stat_account(mm, vma->vm_flags, (end - start) >> PAGE_SHIFT);
++	return true;
++}
++
++void repl_window_init(struct mm_struct *mm)
++{
++	struct vm_unmapped_area_info info = {
++		.flags = VM_UNMAPPED_AREA_TOPDOWN,
++		.length = PGDIR_SIZE,
++		.low_limit = PAGE_SIZE,
++		.high_limit = mm->mmap_base,
++		.align_mask = ~PGDIR_MASK,
++	};
++	unsigned long addr;
++
++	mmap_write_lock(mm);
++
++	addr = vm_unmapped_area(&info);
++	if (IS_ERR_VALUE(addr))
++		goto out;
++
++	if (!repl_placeholder_insert(mm, addr, addr + PGDIR_SIZE))
++		goto out;
++	mm->repl->window = addr;
++
++out:
++	mmap_write_unlock(mm);
++}
++
++void repl_window_refill(struct mm_struct *mm, unsigned long start,
++			unsigned long end)
++{
++	unsigned long w = mm->repl->window;
++	struct vm_area_struct *vma;
++
++	VMA_ITERATOR(vmi, mm, 0);
++	start = max(start, w);
++	end = min(end, w + PGDIR_SIZE);
++	if (!w || start >= end)
++		return;
++
++	vma = vma_lookup(mm, start - 1);
++	if (vma && vma->vm_ops == &repl_window_ops)
++		start = vma->vm_start;
++	vma = vma_lookup(mm, end);
++	if (vma && vma->vm_ops == &repl_window_ops)
++		end = vma->vm_end;
++
++	vma_iter_set(&vmi, start);
++	WARN_ON_ONCE(do_vmi_munmap(&vmi, mm, start, end - start, NULL, false));
++	WARN_ON_ONCE(!repl_placeholder_insert(mm, start, end));
++}
++
++static bool repl_file_registered(struct file *file)
++{
++	char buf[256], *path;
++	bool found = false;
++	int i;
++
++	path = d_path(&file->f_path, buf, sizeof(buf));
++	if (IS_ERR(path))
++		return false;
++	mutex_lock(&repl_files_lock);
++	for (i = 0; i < ARRAY_SIZE(repl_files) && !found; i++)
++		found = repl_files[i][0] && strstr(path, repl_files[i]);
++	mutex_unlock(&repl_files_lock);
++	return found;
++}
++
++static struct address_space *repl_file_mapping(struct file *file)
++{
++	return d_real_inode(file->f_path.dentry)->i_mapping;
++}
++
++bool repl_mmap_eligible(struct mm_struct *mm, struct file *file,
++			unsigned long flags)
++{
++	bool shared = flags & MAP_SHARED; /* also MAP_SHARED_VALIDATE */
++
++	if (!repl_has_pgds(mm) || (flags & (MAP_FIXED | MAP_HUGETLB)))
++		return false;
++	if (!file)
++		return (flags & MAP_REPL) && (flags & MAP_TYPE) == MAP_PRIVATE;
++	return shared && !mapping_mapped(repl_file_mapping(file)) &&
++	       ((flags & MAP_REPL) || repl_file_registered(file));
++}
++
++/* a file in a window has no other mapping, so its first vma tells */
++bool repl_file_replicated(struct file *file, unsigned long flags)
++{
++	struct address_space *mapping = repl_file_mapping(file);
++	bool writes = (flags & MAP_SHARED) && (file->f_mode & FMODE_WRITE);
++	struct vm_area_struct *vma;
++	bool replicated;
++
++	/* no writer: every mapping reads the same data */
++	if (!writes && !mapping_writably_mapped(mapping))
++		return false;
++
++	i_mmap_lock_read(mapping);
++	vma = mapping_rmap_tree_iter_first(mapping, 0, ULONG_MAX);
++	replicated = vma && addr_is_replicated(vma->vm_mm, vma->vm_start);
++	i_mmap_unlock_read(mapping);
++	return replicated;
++}
++
++unsigned long repl_get_window_area(struct mm_struct *mm, unsigned long len)
++{
++	unsigned long start = mm->repl->window;
++	struct vm_area_struct *vma;
++
++	VMA_ITERATOR(vmi, mm, start);
++	if (!start)
++		return 0;
++	for_each_vma_range(vmi, vma, start + PGDIR_SIZE) {
++		if (vma->vm_ops == &repl_window_ops &&
++		    vma->vm_end - vma->vm_start >= len)
++			return vma->vm_start;
++	}
++	return 0;
++}
++
++static inline bool repl_pte_rdprotected(pte_t pte)
++{
++	return pte_protnone(pte);
++}
++
++static inline bool repl_pte_uptodate(pte_t pte)
++{
++	return pte_present(pte) && !repl_pte_rdprotected(pte);
++}
++
++static inline bool repl_on_main_node(struct mm_struct *mm, pgd_t *pgd)
++{
++	return pgd == mm->pgd;
++}
++
++static bool repl_needs_cow(struct vm_area_struct *vma, unsigned long addr,
++			   pte_t main)
++{
++	struct page *page = vm_normal_page(vma, addr, main);
++
++	return !(vma->vm_flags & VM_SHARED) &&
++	       (!page || !PageAnonExclusive(page));
++}
++
++static inline pte_t repl_pte_rdprotect(pte_t pte)
++{
++	return pte_modify(pte, PAGE_NONE);
++}
++
++static inline pte_t repl_pte_rdunprotect(pte_t pte, struct vm_area_struct *vma)
++{
++	return pte_modify(pte, vma->vm_page_prot);
++}
++
++static pmd_t *repl_pmd_find(struct mm_struct *mm, pgd_t *pgd,
++			    unsigned long addr)
++{
++	p4d_t *p4d;
++	pud_t *pud;
++
++	p4d = p4d_offset(pgd_offset_pgd(pgd, addr), addr);
++	if (p4d_none_or_clear_bad(p4d))
++		return NULL;
++	pud = pud_offset(p4d, addr);
++	if (pud_none_or_clear_bad(pud))
++		return NULL;
++	return pmd_offset(pud, addr);
++}
++
++static pte_t *repl_pte_map(struct mm_struct *mm, pgd_t *pgd, unsigned long addr)
++{
++	pmd_t *pmd = repl_pmd_find(mm, pgd, addr);
++
++	return pmd ? pte_offset_map(pmd, addr) : NULL;
++}
++
++/* @addr's pte in the next tree after @nid's, the last one unmapped */
++static pte_t *repl_pte_next(struct mm_struct *mm, unsigned long addr,
++			    pgd_t *skip, int *nid, pte_t *ptep)
++{
++	pgd_t *pgd;
++
++	if (ptep)
++		pte_unmap(ptep);
++	while ((*nid = next_node(*nid, mm->repl->nodes)) < MAX_NUMNODES) {
++		pgd = mm->repl->pgds[*nid];
++		ptep = pgd == skip ? NULL : repl_pte_map(mm, pgd, addr);
++		if (ptep)
++			return ptep;
++	}
++	return NULL;
++}
++
++/* @addr's pte in each tree but @skip, mapped for the body: no break out of it */
++#define for_each_repl_pte(mm, addr, skip, nid, ptep) \
++	for (nid = -1, ptep = NULL;                  \
++	     (ptep = repl_pte_next(mm, addr, skip, &nid, ptep));)
++
++static pte_t *repl_pte_map_lock(struct mm_struct *mm, pgd_t *pgd,
++				unsigned long addr, spinlock_t **ptl)
++{
++	pmd_t *pmd = repl_pmd_find(mm, pgd, addr);
++
++	return pmd ? pte_offset_map_lock(mm, pmd, addr, ptl) : NULL;
++}
++
++static pte_t repl_pte_read(struct mm_struct *mm, pgd_t *pgd, unsigned long addr)
++{
++	pte_t *ptep = repl_pte_map(mm, pgd, addr), pte = __pte(0);
++
++	if (ptep) {
++		pte = ptep_get_lockless(ptep);
++		pte_unmap(ptep);
++	}
++	return pte;
++}
++
++static inline struct vm_fault repl_vmf(struct vm_area_struct *vma,
++				       unsigned long addr, unsigned int flags)
++{
++	return (struct vm_fault){
++		.vma = vma,
++		.address = addr & PAGE_MASK,
++		.real_address = addr,
++		.flags = flags,
++		.pgoff = linear_page_index(vma, addr),
++		.gfp_mask = __get_fault_gfp_mask(vma),
++	};
++}
++
++static void repl_copy(struct vm_area_struct *vma, unsigned long addr,
++		      struct page *dst, struct page *src)
++{
++	copy_user_highpage(dst, src, addr, vma);
++	trace_repl_copy(addr, page_to_pfn(src), page_to_pfn(dst));
++}
++
++/* pages a node can take above repl_free_percent */
++static long repl_node_room(int nid)
++{
++	long free = sum_zone_node_page_state(nid, NR_FREE_PAGES);
++
++	return free -
++	       node_present_pages(nid) * READ_ONCE(repl_free_percent) / 100;
++}
++
++#ifdef CONFIG_MEMCG
++/* pages the memcg can take before its limit, less repl_free_percent */
++static long repl_memcg_room(struct mm_struct *mm)
++{
++	struct mem_cgroup *memcg = get_mem_cgroup_from_mm(mm);
++	unsigned long limit;
++	long room = LONG_MAX;
++
++	if (!memcg)
++		return LONG_MAX;
++	if (mem_cgroup_is_root(memcg))
++		goto out;
++	limit = READ_ONCE(memcg->memory.high);
++	if (limit == PAGE_COUNTER_MAX)
++		limit = READ_ONCE(memcg->memory.max);
++	if (limit != PAGE_COUNTER_MAX)
++		room = (long)(limit -
++			      limit * READ_ONCE(repl_free_percent) / 100) -
++		       (long)page_counter_read(&memcg->memory);
++out:
++	mem_cgroup_put(memcg);
++	return room;
++}
++#else
++static long repl_memcg_room(struct mm_struct *mm)
++{
++	return LONG_MAX;
++}
++#endif
++
++static bool repl_has_room(struct mm_struct *mm, int nid)
++{
++	return repl_node_room(nid) > 0 && repl_memcg_room(mm) > 0;
++}
++
++/* copies memory can take back: the nodes' room, capped by the memcg's */
++static long repl_room(struct mm_struct *mm)
++{
++	long room = 0;
++	int nid;
++
++	for_each_online_node(nid)
++		room += max(repl_node_room(nid), 0L);
++	return min(room, repl_memcg_room(mm));
++}
++
++/* a copy is optional: from its node's free memory, or not at all */
++#define REPL_GFP \
++	((GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) | __GFP_THISNODE | __GFP_NOWARN)
++
++static struct folio *repl_prealloc_folio(struct vm_area_struct *vma, int nid)
++{
++	struct folio *folio;
++
++	if (READ_ONCE(repl_pgtable_only) || !repl_has_room(vma->vm_mm, nid))
++		return NULL;
++	folio = __folio_alloc_node(REPL_GFP, 0, nid);
++	if (folio && mem_cgroup_charge(folio, vma->vm_mm, REPL_GFP)) {
++		folio_put(folio);
++		return NULL;
++	}
++	return folio;
++}
++
++static pmd_t *repl_alloc_pgtables(struct mm_struct *mm, pgd_t *pgd,
++				  unsigned long addr)
++{
++	p4d_t *p4d = p4d_alloc(mm, pgd_offset_pgd(pgd, addr), addr);
++	pud_t *pud;
++	pmd_t *pmd;
++
++	if (!p4d)
++		return NULL;
++	pud = pud_alloc(mm, p4d, addr);
++	if (!pud)
++		return NULL;
++	pmd = pmd_alloc(mm, pud, addr);
++	if (!pmd || pte_alloc(mm, pmd))
++		return NULL;
++	return pmd;
++}
++
++static int repl_nth_node(unsigned long n)
++{
++	int nid = first_online_node;
++
++	for (n %= num_online_nodes(); n; n--)
++		nid = next_online_node(nid);
++	return nid;
++}
++
++static int repl_interleave_nid(struct vm_area_struct *vma, unsigned long addr,
++			       unsigned int order)
++{
++	return repl_nth_node(linear_page_index(vma, addr) >> order);
++}
++
++static int repl_main_nid(struct vm_area_struct *vma, unsigned long addr)
++{
++	struct mm_struct *mm = vma->vm_mm;
++
++	switch (READ_ONCE(repl_main_placement)) {
++	case REPL_MAIN_FIRST_TOUCH:
++		return numa_node_id();
++	case REPL_MAIN_INTERLEAVE:
++		return repl_interleave_nid(vma, addr, 0);
++	case REPL_MAIN_DYNAMIC:
++		if (!repl_has_room(mm, mm->repl->main_nid))
++			return repl_interleave_nid(vma, addr, 0);
++	}
++
++	return mm->repl->main_nid;
++}
++
++/* time spent keeping replicas coherent: what krepld weighs against the process */
++static void repl_cost_add(struct mm_struct *mm, u64 start)
++{
++	atomic64_add(ktime_get_ns() - start, &mm->repl->cost_ns);
++}
++
++/* a copy on some node: every write pays to keep it coherent */
++static bool repl_page_replicated(struct mm_struct *mm, unsigned long addr,
++				 pte_t main)
++{
++	bool replicated = false;
++	pte_t *ptep, pte;
++	int nid;
++
++	for_each_repl_pte(mm, addr, mm->pgd, nid, ptep) {
++		pte = ptep_get(ptep);
++		replicated |= pte_present(pte) && pte_pfn(pte) != pte_pfn(main);
++	}
++	return replicated;
++}
++
++/* a node reads main from another node: the page is already counted in spent */
++static bool repl_page_shared(struct mm_struct *mm, unsigned long addr,
++			     pte_t main)
++{
++	int main_nid = pfn_to_nid(pte_pfn(main));
++	bool shared = false;
++	pte_t *ptep, pte;
++	int nid;
++
++	for_each_repl_pte(mm, addr, mm->pgd, nid, ptep) {
++		pte = ptep_get(ptep);
++		shared |= pte_present(pte) && pte_pfn(pte) == pte_pfn(main) &&
++			  nid != main_nid;
++	}
++	return shared;
++}
++
++/* a write that would copy or keep copies coherent shares main, within the budget */
++static bool repl_write_costly(struct mm_struct *mm, unsigned long addr,
++			      pte_t pte, pte_t main)
++{
++	struct mm_repl *r = mm->repl;
++
++	if (!(pte_none(pte) || repl_page_replicated(mm, addr, main)))
++		return false;
++	if (pte_none(pte) && repl_page_shared(mm, addr, main))
++		return true;
++	if (atomic_long_read(&r->spent) >= READ_ONCE(r->budget))
++		return false;
++	atomic_long_inc(&r->spent);
++	return true;
++}
++
++/* replication lost locality: krepld restores it later */
++static void repl_degrade(struct mm_struct *mm)
++{
++	WRITE_ONCE(mm->repl->degraded, true);
++}
++
++static vm_fault_t repl_install_main(struct vm_area_struct *vma,
++				    unsigned long addr, unsigned int flags,
++				    pmd_t *pmd, pte_t main)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	struct vm_fault vmf =
++		repl_vmf(vma, addr, flags | FAULT_FLAG_ORIG_PTE_VALID);
++	int nid = repl_main_nid(vma, addr);
++	unsigned short mode = repl_has_room(mm, nid) ? MPOL_BIND :
++						       MPOL_PREFERRED;
++	bool missing = pte_none(main);
++	struct mempolicy *old;
++	pmd_t dummy;
++	int ret;
++
++	vmf.pmd = pmd;
++	vmf.orig_pte = main;
++	if (missing && vma_is_anonymous(vma))
++		vmf.flags |= FAULT_FLAG_WRITE; /* no zero page */
++	/* swap, migration: do_swap_page expects the pte mapped */
++	if (!missing)
++		vmf.pte = pte_offset_map_rw_nolock(mm, pmd, addr, &dummy,
++						   &vmf.ptl);
++	if (!missing && !vmf.pte)
++		return 0;
++
++	old = repl_push_alloc_node(nid, mode);
++	ret = missing ? do_pte_missing(&vmf) : do_swap_page(&vmf);
++	repl_pop_alloc_node(old);
++
++	main = repl_pte_read(mm, mm->pgd, addr);
++	if (pte_present(main) && missing)
++		trace_repl_main_fill(mm->repl->main_nid, addr, pte_pfn(main));
++	else if (pte_present(main))
++		trace_repl_main_swapin(mm->repl->main_nid, addr, pte_pfn(main));
++	/* a page cache page found off its home */
++	if (pte_present(main) && pfn_to_nid(pte_pfn(main)) != nid)
++		repl_degrade(mm);
++	return ret;
++}
++
++static void repl_wrprotect_all(struct vm_area_struct *vma, unsigned long addr)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	bool flush = false;
++	pte_t *ptep;
++	int nid;
++
++	for_each_repl_pte(mm, addr, NULL, nid, ptep) {
++		if (!pte_write(ptep_get(ptep)))
++			continue;
++		trace_repl_wrprotect(nid, addr, pte_pfn(ptep_get(ptep)));
++		ptep_set_wrprotect(mm, addr, ptep);
++		flush = true;
++	}
++	if (flush)
++		flush_tlb_page(vma, addr);
++}
++
++static void repl_install_replica(struct vm_area_struct *vma, unsigned long addr,
++				 pte_t *mainp, pte_t *ptep, bool share,
++				 struct folio **prealloc_folio)
++{
++	struct folio *folio = *prealloc_folio;
++	pte_t main = ptep_get(mainp), pte;
++	struct page *main_page = vm_normal_page(vma, addr, main);
++
++	VM_WARN_ON_ONCE(ptep == mainp);
++
++	if (share || !folio || !main_page ||
++	    page_to_nid(main_page) == folio_nid(folio)) {
++		trace_repl_share(numa_node_id(), addr, pte_pfn(main));
++		if (main_page && page_to_nid(main_page) != numa_node_id())
++			repl_degrade(vma->vm_mm);
++		set_pte_at(vma->vm_mm, addr, ptep, main);
++		return;
++	}
++	*prealloc_folio = NULL;
++
++	/* stale main: skip the copy, repl_handle_rdprotect refreshes it next */
++	if (!repl_pte_rdprotected(main)) {
++		repl_wrprotect_all(vma, addr);
++		repl_copy(vma, addr, folio_page(folio, 0), main_page);
++	}
++	__folio_mark_uptodate(folio);
++	folio_add_new_anon_rmap(folio, vma, addr, RMAP_EXCLUSIVE);
++	folio_clear_swapbacked(folio);
++	folio_add_lru_vma(folio, vma);
++	inc_mm_counter(vma->vm_mm, MM_ANONPAGES);
++
++	pte = pte_wrprotect(folio_mk_pte(folio, vma->vm_page_prot));
++	if (repl_pte_rdprotected(main))
++		pte = repl_pte_rdprotect(pte);
++	trace_repl_install(numa_node_id(), addr, folio_pfn(folio));
++	set_pte_at(vma->vm_mm, addr, ptep, pte);
++	update_mmu_cache(vma, addr, ptep);
++}
++
++static bool repl_folio_lock_dirty(struct folio *folio, bool *held)
++{
++	*held = !folio_trylock(folio);
++	if (*held)
++		return false;
++	if (folio_test_dirty(folio))
++		return true;
++	folio_unlock(folio);
++	return false;
++}
++
++static vm_fault_t repl_page_mkwrite(struct vm_area_struct *vma,
++				    unsigned long addr, unsigned int flags,
++				    struct page *page)
++{
++	struct vm_fault vmf = repl_vmf(vma, addr, flags);
++	struct folio *folio = page_folio(page);
++	vm_fault_t ret;
++
++	vmf.page = page;
++	if (vma->vm_ops->page_mkwrite) {
++		ret = vmf_can_call_fault(&vmf);
++		if (ret)
++			return ret;
++		ret = do_page_mkwrite(&vmf, folio);
++		if (!ret || (ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE)))
++			return ret;
++	} else {
++		folio_lock(folio);
++	}
++
++	ret = fault_dirty_shared_page(&vmf);
++	return ret;
++}
++
++static pte_t repl_find_uptodate(struct mm_struct *mm, pgd_t *pgd,
++				unsigned long addr, unsigned long pfn)
++{
++	pgd_t *repl_pgd;
++	pte_t pte, found = __pte(0);
++	int nid;
++
++	for_each_repl_pgd(mm, nid, repl_pgd) {
++		if (repl_pgd == pgd)
++			continue;
++		pte = repl_pte_read(mm, repl_pgd, addr);
++		if (!repl_pte_uptodate(pte))
++			continue;
++		if (pte_pfn(pte) == pfn)
++			return pte;
++		found = pte;
++	}
++	return found;
++}
++
++static bool repl_refresh_page(struct vm_area_struct *vma, pgd_t *pgd,
++			      unsigned long addr, pte_t pte)
++{
++	pte_t src = repl_find_uptodate(vma->vm_mm, pgd, addr, pte_pfn(pte));
++
++	if (!pte_present(src))
++		return false;
++	if (pte_pfn(src) != pte_pfn(pte)) {
++		repl_wrprotect_all(vma, addr);
++		repl_copy(vma, addr, vm_normal_page(vma, addr, pte),
++			  vm_normal_page(vma, addr, src));
++	}
++	return true;
++}
++
++static struct folio *repl_release_replica(struct vm_area_struct *vma, int nid,
++					  unsigned long addr, struct page *page)
++{
++	struct folio *folio = page_folio(page);
++
++	folio_remove_rmap_pte(folio, page, vma);
++	dec_mm_counter(vma->vm_mm, MM_ANONPAGES);
++	trace_repl_free(nid, addr, folio_pfn(folio));
++	return folio;
++}
++
++/* off the LRU onto @list, counted as isolated until it moves or goes back */
++static bool repl_isolate(struct folio *folio, struct list_head *list)
++{
++	if (!folio_isolate_lru(folio))
++		return false;
++	node_stat_mod_folio(folio, NR_ISOLATED_ANON + folio_is_file_lru(folio),
++			    folio_nr_pages(folio));
++	list_add_tail(&folio->lru, list);
++	return true;
++}
++
++static void repl_handle_rdprotect(struct vm_area_struct *vma, pgd_t *pgd,
++				  unsigned long addr, pte_t *ptep)
++{
++	pte_t pte = ptep_get(ptep);
++
++	WARN_ON_ONCE(!repl_refresh_page(vma, pgd, addr, pte));
++	set_pte_at(vma->vm_mm, addr, ptep,
++		   pte_wrprotect(repl_pte_rdunprotect(pte, vma)));
++	update_mmu_cache(vma, addr, ptep);
++	trace_repl_refresh(numa_node_id(), addr, pte_pfn(pte));
++}
++
++/* replicas of another page than @pfn go stale; ptes sharing it stay valid */
++static bool repl_invalidate(struct vm_area_struct *vma, pgd_t *pgd,
++			    unsigned long addr, unsigned long pfn)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	bool flush = false;
++	pte_t *other, pte;
++	int nid;
++
++	for_each_repl_pte(mm, addr, pgd, nid, other) {
++		pte = ptep_get(other);
++		if (!(repl_pte_uptodate(pte) && pte_pfn(pte) != pfn))
++			continue;
++		trace_repl_invalidate(nid, addr, pte_pfn(pte));
++		pte = ptep_modify_prot_start(vma, addr, other);
++		ptep_modify_prot_commit(vma, addr, other, pte,
++					repl_pte_rdprotect(pte));
++		flush = true;
++	}
++	if (flush)
++		flush_tlb_page(vma, addr);
++	return flush;
++}
++
++/* main takes the last write from an up-to-date replica */
++static void repl_sync_main(struct vm_area_struct *vma, unsigned long addr,
++			   pte_t *mainp)
++{
++	pte_t main = ptep_get(mainp);
++	u64 start;
++
++	if (!repl_pte_rdprotected(main))
++		return;
++	start = ktime_get_ns();
++	trace_repl_sync(vma->vm_mm->repl->main_nid, addr, pte_pfn(main));
++	repl_handle_rdprotect(vma, vma->vm_mm->pgd, addr, mainp);
++	repl_cost_add(vma->vm_mm, start);
++	folio_mark_dirty(page_folio(vm_normal_page(vma, addr, main)));
++}
++
++static void repl_drop_pte(struct vm_area_struct *vma, int nid,
++			  unsigned long addr, pte_t *ptep,
++			  unsigned long main_pfn)
++{
++	struct page *page;
++	pte_t pte = ptep_get(ptep);
++
++	if (!pte_present(pte))
++		return;
++	pte = ptep_clear_flush(vma, addr, ptep);
++	page = vm_normal_page(vma, addr, pte);
++	if (pte_pfn(pte) == main_pfn) {
++		/* a write through the sharer dirtied main's folio */
++		if (page && pte_dirty(pte))
++			folio_mark_dirty(page_folio(page));
++		trace_repl_unshare(nid, addr, main_pfn);
++	} else if (page) {
++		folio_put(repl_release_replica(vma, nid, addr, page));
++	}
++}
++
++static void repl_drop(struct vm_area_struct *vma, int nid, unsigned long addr,
++		      unsigned long main_pfn)
++{
++	pte_t *ptep =
++		repl_pte_map(vma->vm_mm, vma->vm_mm->repl->pgds[nid], addr);
++
++	if (!ptep)
++		return;
++	repl_drop_pte(vma, nid, addr, ptep, main_pfn);
++	pte_unmap(ptep);
++}
++
++/* true if copies elsewhere went stale */
++static bool repl_handle_write(struct vm_area_struct *vma, pgd_t *pgd,
++			      unsigned long addr, pte_t *ptep)
++{
++	unsigned long pfn = pte_pfn(ptep_get(ptep));
++	bool invalidated = repl_invalidate(vma, pgd, addr, pfn);
++	pte_t pte;
++
++	/* after invalidate: a stale TLB entry elsewhere could still write otherwise */
++	pte = ptep_get(ptep);
++	pte = pte_mkyoung(pte);
++	pte = pte_mkdirty(pte);
++	pte = maybe_mkwrite(pte, vma);
++	trace_repl_write(numa_node_id(), addr, pfn);
++	if (ptep_set_access_flags(vma, addr, ptep, pte, 1))
++		update_mmu_cache(vma, addr, ptep);
++	return invalidated;
++}
++
++/* written while copied on other nodes: copies become sharers, all writable */
++static void repl_unreplicate(struct vm_area_struct *vma, unsigned long addr,
++			     pte_t *mainp)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	pte_t *ptep, pte, shared;
++	int nid;
++
++	trace_repl_unreplicate(mm->repl->main_nid, addr,
++			       pte_pfn(ptep_get(mainp)));
++
++	repl_sync_main(vma, addr, mainp);
++	shared = pte_mkdirty(maybe_mkwrite(ptep_get(mainp), vma));
++
++	for_each_repl_pte(mm, addr, NULL, nid, ptep) {
++		pte = ptep_get(ptep);
++		if (pte_present(pte) && pte_pfn(pte) != pte_pfn(shared)) {
++			repl_drop_pte(vma, nid, addr, ptep, pte_pfn(shared));
++			set_pte_at(mm, addr, ptep, shared);
++		} else if (pte_present(pte) &&
++			   ptep_set_access_flags(vma, addr, ptep, shared, 1)) {
++			update_mmu_cache(vma, addr, ptep);
++		}
++	}
++	repl_degrade(mm);
++}
++
++bool repl_zap_replicas(struct mmu_gather *tlb, struct vm_area_struct *vma,
++		       unsigned long addr, pte_t *mainp)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	pte_t main, *ptep, pte;
++	struct folio *folio;
++	bool full = false;
++	struct page *page;
++	unsigned long long main_pfn;
++	int nid;
++
++	main = ptep_get(mainp);
++	if (!pte_present(main)) {
++		if (!softleaf_is_migration(softleaf_from_pte(main)))
++			return false; /* swapped out: replicas went first */
++		/* a migration entry still names main's page */
++		main_pfn = softleaf_to_pfn(softleaf_from_pte(main));
++	} else {
++		main_pfn = pte_pfn(main);
++	}
++	trace_repl_main_zap(tlb->mm->repl->main_nid, addr, main_pfn);
++	if (vma->vm_flags & VM_SHARED && pte_present(main))
++		repl_sync_main(vma, addr, mainp);
++
++	for_each_repl_pte(mm, addr, mm->pgd, nid, ptep) {
++		pte = ptep_get_and_clear(mm, addr, ptep);
++		tlb_remove_tlb_entry(tlb, ptep, addr);
++
++		page = pte_present(pte) ? vm_normal_page(vma, addr, pte) : NULL;
++		if (!page || pte_pfn(pte) == main_pfn)
++			continue; /* none, or main's page: main's zap frees it */
++
++		folio = repl_release_replica(vma, nid, addr, page);
++		if (!full) {
++			full = __tlb_remove_folio_pages(tlb, page, 1, false);
++			continue;
++		}
++		/* @tlb takes no more pages: flush this one ourselves */
++		flush_tlb_page(vma, addr);
++		folio_put(folio);
++	}
++
++	return full;
++}
++
++/* sharers wait for main's new page, unflushed: main's unmap flushes the mm */
++static void repl_migrate_unshare(struct vm_area_struct *vma, unsigned long addr,
++				 pte_t main)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	bool flush = false;
++	pte_t *ptep, pte;
++	int nid;
++
++	for_each_repl_pte(mm, addr, mm->pgd, nid, ptep) {
++		pte = ptep_get(ptep);
++		if (pte_present(pte) && pte_pfn(pte) == pte_pfn(main)) {
++			/* sharer: its dirty bit goes to the folio */
++			pte = ptep_get_and_clear(mm, addr, ptep);
++			if (pte_dirty(pte))
++				folio_mark_dirty(page_folio(
++					vm_normal_page(vma, addr, main)));
++			set_pte_at(mm, addr, ptep, repl_pte_rdprotect(pte));
++		} else if (pte_write(pte)) {
++			trace_repl_wrprotect(nid, addr, pte_pfn(pte));
++			ptep_set_wrprotect(mm, addr, ptep);
++			flush = true;
++		}
++	}
++	if (flush)
++		flush_tlb_page(vma, addr);
++}
++
++void repl_migrate_start(struct vm_area_struct *vma, unsigned long addr,
++			pte_t *mainp)
++{
++	trace_repl_migrate_start(vma->vm_mm->repl->main_nid, addr,
++				 pte_pfn(ptep_get(mainp)));
++	repl_sync_main(vma, addr, mainp);
++	repl_migrate_unshare(vma, addr, ptep_get(mainp));
++}
++
++/* main lives on its new page: remote sharers follow it, a local one copies on its next read */
++pte_t repl_migrate_done(struct vm_area_struct *vma, unsigned long addr,
++			pte_t pte, unsigned long old_pfn, bool writable)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	int nid, src = pfn_to_nid(old_pfn), dst = pfn_to_nid(pte_pfn(pte));
++	pte_t *ptep, old;
++
++	trace_repl_migrate_done(addr, old_pfn, pte_pfn(pte));
++	if (!writable)
++		pte = pte_wrprotect(pte);
++	for_each_repl_pte(mm, addr, mm->pgd, nid, ptep) {
++		old = ptep_get(ptep);
++		if (pte_present(old) && pte_pfn(old) == old_pfn && nid != src) {
++			ptep_clear_flush(vma, addr, ptep);
++			set_pte_at(mm, addr, ptep, pte);
++		} else if (nid == dst || nid == src) {
++			repl_drop_pte(vma, nid, addr, ptep, old_pfn);
++		}
++	}
++	return pte;
++}
++
++/* replicas are cleaned too: their next write faults and redirties the folio */
++void repl_mkclean_main(struct vm_area_struct *vma, unsigned long addr,
++		       pte_t *mainp)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	pte_t main, *ptep, pte;
++	int nid;
++
++	main = ptep_get(mainp);
++	trace_repl_mkclean(mm->repl->main_nid, addr, pte_pfn(main));
++
++	repl_sync_main(vma, addr, mainp);
++	for_each_repl_pte(mm, addr, mm->pgd, nid, ptep) {
++		pte = ptep_get(ptep);
++		if (pte_present(pte) && (pte_write(pte) || pte_dirty(pte))) {
++			pte = ptep_clear_flush(vma, addr, ptep);
++			set_pte_at(mm, addr, ptep,
++				   pte_mkclean(pte_wrprotect(pte)));
++		}
++	}
++}
++
++/* main is in use through a replica or sharer that was accessed */
++bool repl_replicas_young(struct vm_area_struct *vma, unsigned long addr,
++			 pte_t *mainp, unsigned int nr)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	unsigned long start = addr;
++	bool young = false;
++	unsigned int i;
++	pte_t *ptep;
++	int nid;
++
++	for (i = 0; i < nr; i++, addr += PAGE_SIZE) {
++		for_each_repl_pte(mm, addr, mm->pgd, nid, ptep)
++			if (pte_present(ptep_get(ptep)))
++				young |= ptep_test_and_clear_young(vma, addr,
++								   ptep);
++	}
++	if (young)
++		trace_repl_referenced(mm->repl->main_nid, start,
++				      pte_pfn(ptep_get(mainp)));
++	return young;
++}
++
++/* where main should move under its placement policy, the scanned folio being
++ * main itself or one of its replicas
++ */
++void repl_check_placement(struct vm_area_struct *vma, unsigned long addr,
++			  struct folio *folio, struct repl_move *repl_move)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	struct folio *main;
++	bool is_main;
++	pte_t pte;
++	int home_nid;
++
++	if (!repl_move || repl_move->main_folio)
++		return;
++	if (READ_ONCE(repl_main_placement) != REPL_MAIN_DYNAMIC)
++		return;
++
++	pte = repl_pte_read(mm, mm->pgd, addr);
++	main = pte_present(pte) ? vm_normal_folio(vma, addr, pte) : NULL;
++	if (!main)
++		return;
++
++	home_nid = repl_interleave_nid(vma, addr, folio_order(main));
++	if (home_nid == folio_nid(main))
++		return;
++
++	is_main = main == folio;
++	if (!is_main && !folio_try_get(main))
++		return;
++
++	repl_move->main_folio = main;
++	repl_move->nid = home_nid;
++	repl_degrade(mm);
++}
++
++/* a replica is aged by its own pte, which the rmap walk never sees */
++int repl_test_clear_replica_young(struct vm_area_struct *vma,
++				  unsigned long addr, struct folio *folio,
++				  struct repl_move *repl_move)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	pte_t *ptep;
++	int young;
++
++	if (!repl_move || repl_move->pressure)
++		return 0;
++	if (pte_pfn(repl_pte_read(mm, mm->pgd, addr)) == folio_pfn(folio))
++		return 0;
++	ptep = repl_pte_map(mm, mm->repl->pgds[folio_nid(folio)], addr);
++	if (!ptep)
++		return 0;
++	young = ptep_test_and_clear_young(vma, addr, ptep);
++	pte_unmap(ptep);
++	return young;
++}
++
++static struct folio *repl_move_alloc(struct folio *src, unsigned long nid)
++{
++	/* spread: the node interleave gives this file offset */
++	if (nid == NUMA_NO_NODE)
++		nid = repl_nth_node(src->index >> folio_order(src));
++	return __folio_alloc_node(REPL_GFP | __GFP_NOMEMALLOC, folio_order(src),
++				  nid);
++}
++
++static struct folio *repl_misplaced_main(struct vm_area_struct *vma,
++					 unsigned long addr, pte_t main)
++{
++	struct folio *folio = vm_normal_folio(vma, addr, main);
++
++	if (!folio || folio_nid(folio) ==
++		      repl_interleave_nid(vma, addr, folio_order(folio)))
++		return NULL;
++	folio_get(folio);
++	return folio;
++}
++
++/* off the pte lock: main to @nid, NUMA_NO_NODE spreads it. Takes the reference */
++static void repl_move_main(struct folio *folio, int nid, enum migrate_mode mode)
++{
++	LIST_HEAD(list);
++	bool isolated = repl_isolate(folio, &list);
++
++	folio_put(folio); /* isolation holds main now */
++	if (isolated && migrate_pages(&list, repl_move_alloc, NULL, nid, mode,
++				      MR_NUMA_MISPLACED, NULL))
++		putback_movable_pages(&list);
++}
++
++/* reclaim moves main: the scanned folio itself, or main of a scanned replica */
++bool repl_migrate_misplaced(struct folio *folio, struct repl_move *repl_move,
++			    bool keep)
++{
++	LIST_HEAD(list);
++
++	/* a replica on main's home: main migrates here, replica get thus reclaimed */
++	if (repl_move->main_folio != folio) {
++		if (keep)
++			folio_put(repl_move->main_folio);
++		else
++			repl_move_main(repl_move->main_folio, repl_move->nid,
++				       MIGRATE_ASYNC);
++		return false;
++	}
++
++	/* main itself, kept by reclaim: it moves instead */
++	if (!keep)
++		return false;
++	folio_unlock(folio);
++	list_add(&folio->lru, &list);
++	if (!migrate_pages(&list, repl_move_alloc, NULL, repl_move->nid,
++			   MIGRATE_ASYNC, MR_NUMA_REPL_DEMOTION, NULL))
++		return true;
++	list_del(&folio->lru);
++	folio_lock(folio);
++	return false;
++}
++
++void repl_unmap_main(struct vm_area_struct *vma, unsigned long addr,
++		     pte_t *mainp)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	pte_t main = ptep_get(mainp), *ptep;
++	int nid;
++
++	trace_repl_unmap_main(mm->repl->main_nid, addr, pte_pfn(main));
++	repl_sync_main(vma, addr, mainp);
++	for_each_repl_pte(mm, addr, mm->pgd, nid, ptep)
++		repl_drop_pte(vma, nid, addr, ptep, pte_pfn(main));
++}
++
++/* reclaim of a replica: main takes its last write first */
++bool repl_unmap_replica(struct vm_area_struct *vma, unsigned long addr,
++			struct folio *folio)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	spinlock_t *ptl;
++	pte_t *mainp, main;
++	bool replica;
++
++	mainp = repl_pte_map_lock(mm, mm->pgd, addr, &ptl);
++	if (!mainp)
++		return false;
++
++	main = ptep_get(mainp);
++	replica = pte_present(main) && pte_pfn(main) != folio_pfn(folio);
++	if (replica) {
++		trace_repl_unmap_replica(folio_nid(folio), addr,
++					 folio_pfn(folio));
++		repl_sync_main(vma, addr, mainp);
++		repl_drop(vma, folio_nid(folio), addr, pte_pfn(main));
++	}
++
++	pte_unmap_unlock(mainp, ptl);
++	return replica;
++}
++
++static bool repl_vma_skip(struct vm_area_struct *vma, void *arg)
++{
++	return !addr_is_replicated(vma->vm_mm, vma->vm_start);
++}
++
++static bool repl_sync_one(struct folio *folio, struct vm_area_struct *vma,
++			  unsigned long addr, void *arg)
++{
++	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, addr, 0);
++
++	while (page_vma_mapped_walk(&pvmw))
++		repl_sync_main(vma, pvmw.address, pvmw.pte);
++	return true;
++}
++
++static bool repl_invalidate_one(struct folio *folio, struct vm_area_struct *vma,
++				unsigned long addr, void *arg)
++{
++	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, addr, 0);
++	u64 start = ktime_get_ns();
++
++	while (page_vma_mapped_walk(&pvmw)) {
++		trace_repl_written(vma->vm_mm->repl->main_nid, pvmw.address,
++				   pte_pfn(ptep_get(pvmw.pte)));
++		repl_invalidate(vma, vma->vm_mm->pgd, pvmw.address,
++				pte_pfn(ptep_get(pvmw.pte)));
++	}
++	repl_cost_add(vma->vm_mm, start);
++	return true;
++}
++
++static void repl_walk_folio(struct folio *folio,
++			    bool (*one)(struct folio *, struct vm_area_struct *,
++					unsigned long, void *))
++{
++	struct rmap_walk_control rwc = {
++		.rmap_one = one,
++		.invalid_vma = repl_vma_skip,
++	};
++
++	if (folio->mapping && folio_mapped(folio))
++		rmap_walk(folio, &rwc);
++}
++
++/* write() is about to change main's folio: it takes the last write first */
++void repl_sync_folio(struct folio *folio)
++{
++	repl_walk_folio(folio, repl_sync_one);
++}
++
++/* write() changed main's folio: its replicas go stale */
++void repl_invalidate_folio(struct folio *folio)
++{
++	repl_walk_folio(folio, repl_invalidate_one);
++}
++
++/* read() is about to copy main's folio out: it takes the last write first */
++void repl_read_folio(struct folio *folio)
++{
++	folio_lock(folio);
++	repl_sync_folio(folio);
++	folio_unlock(folio);
++}
++
++static vm_fault_t repl_handle_pte_fault(struct vm_area_struct *vma, pgd_t *pgd,
++					unsigned long addr, unsigned int flags,
++					struct folio **prealloc_folio)
++{
++	bool write = flags & FAULT_FLAG_WRITE, held;
++	struct mm_struct *mm = vma->vm_mm;
++	struct folio *wp_folio = NULL, *misplaced = NULL;
++	bool share = false, coherent = false;
++	pte_t *mainp, *ptep, main;
++	struct page *page;
++	spinlock_t *ptl;
++	vm_fault_t ret = 0;
++	u64 start = ktime_get_ns(); /* waiting on main's lock is coherence too */
++
++	mainp = repl_pte_map_lock(mm, mm->pgd, addr, &ptl);
++	if (!mainp)
++		return 0; /* freed meanwhile: refault */
++	main = ptep_get(mainp);
++	if (!pte_present(main))
++		goto unlock; /* backed out or zapped meanwhile: refault */
++
++	page = vm_normal_page(vma, addr, main);
++	if (write && (vma->vm_flags & VM_SHARED) && page) {
++		wp_folio = page_folio(page);
++		if (!repl_folio_lock_dirty(wp_folio, &held)) {
++			folio_get(wp_folio);
++			pte_unmap_unlock(mainp, ptl);
++			ret = repl_page_mkwrite(vma, addr, flags, page);
++			folio_put(wp_folio);
++			if (held)
++				repl_cost_add(mm, start);
++			return ret;
++		}
++	}
++	VM_WARN_ON_ONCE(write && repl_needs_cow(vma, addr, main));
++
++	ptep = repl_on_main_node(mm, pgd) ? mainp : repl_pte_map(mm, pgd, addr);
++	if (!ptep)
++		goto unlock; /* freed meanwhile: refault */
++
++	if (write && repl_write_costly(mm, addr, ptep_get(ptep), main)) {
++		share = true;
++		misplaced = repl_misplaced_main(vma, addr, main);
++	}
++	if (pte_none(ptep_get(ptep)))
++		repl_install_replica(vma, addr, mainp, ptep, share,
++				     prealloc_folio);
++	if (share)
++		repl_unreplicate(vma, addr, mainp);
++	if (repl_pte_rdprotected(ptep_get(ptep))) {
++		repl_handle_rdprotect(vma, pgd, addr, ptep);
++		coherent = true;
++	}
++	if (write)
++		coherent |= repl_handle_write(vma, pgd, addr, ptep);
++	if (ptep != mainp)
++		pte_unmap(ptep);
++unlock:
++	if (wp_folio)
++		folio_unlock(wp_folio);
++	pte_unmap_unlock(mainp, ptl);
++	/* a share is counted where it syncs main */
++	if (coherent && !share)
++		repl_cost_add(mm, start);
++	if (misplaced)
++		repl_move_main(misplaced, NUMA_NO_NODE, MIGRATE_SYNC);
++	return ret;
++}
++
++vm_fault_t repl_handle_mm_fault(struct vm_area_struct *vma, unsigned long addr,
++				unsigned int flags)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	pgd_t *pgd = repl_get_numa_pgd(mm);
++	int nid = numa_node_id();
++	struct vm_fault vmf = { .vma = vma, .flags = flags };
++	struct folio *prealloc_folio = NULL;
++	struct mempolicy *old;
++	pmd_t *main_pmd, *pmd;
++	pte_t main;
++	vm_fault_t ret;
++
++	old = repl_push_alloc_node(mm->repl->main_nid, MPOL_PREFERRED);
++	main_pmd = repl_alloc_pgtables(mm, mm->pgd, addr);
++	repl_pop_alloc_node(old);
++	if (!main_pmd)
++		return VM_FAULT_OOM;
++	main = repl_pte_read(mm, mm->pgd, addr);
++
++	if (!pte_present(main)) {
++		ret = repl_install_main(vma, addr, flags, main_pmd, main);
++		if (ret &
++		    (VM_FAULT_ERROR | VM_FAULT_RETRY | VM_FAULT_COMPLETED))
++			return ret;
++	}
++
++	if (!repl_on_main_node(mm, pgd)) {
++		old = repl_push_alloc_node(nid, MPOL_PREFERRED);
++		pmd = repl_alloc_pgtables(mm, pgd, addr);
++		repl_pop_alloc_node(old);
++		if (!pmd)
++			return VM_FAULT_OOM;
++		ret = vmf_anon_prepare(&vmf); /* replicas are anon folios */
++		if (ret)
++			return ret;
++		prealloc_folio = repl_prealloc_folio(vma, nid);
++	}
++
++	ret = repl_handle_pte_fault(vma, pgd, addr & PAGE_MASK, flags,
++				    &prealloc_folio);
++	if (prealloc_folio)
++		folio_put(prealloc_folio);
++	return ret;
++}
++
++static int repl_walk_window(struct mm_struct *mm, const struct mm_walk_ops *ops,
++			    void *private)
++{
++	unsigned long w = mm->repl->window;
++	int ret;
++
++	mmap_read_lock(mm);
++	ret = walk_page_range(mm, w, w + PGDIR_SIZE, ops, private);
++	mmap_read_unlock(mm);
++	return ret;
++}
++
++/* main off its node is isolated */
++static int repl_isolate_main(pte_t *mainp, unsigned long addr,
++			     unsigned long next, struct mm_walk *walk)
++{
++	pte_t main = ptep_get(mainp);
++	struct repl_mains *m = walk->private;
++	struct folio *folio = NULL;
++	int nid = walk->mm->repl->main_nid;
++
++	if (pte_present(main))
++		folio = vm_normal_folio(walk->vma, addr, main);
++	if (!folio)
++		return 0;
++	if (folio_nid(folio) != nid && repl_isolate(folio, &m->list))
++		m->budget -= folio_nr_pages(folio);
++	return m->budget <= 0;
++}
++
++static const struct mm_walk_ops repl_main_ops = {
++	.pte_entry = repl_isolate_main,
++	.walk_lock = PGWALK_RDLOCK,
++};
++
++/* every main to its node, or as many as *budget allows: true once all are */
++static bool repl_move_mains(struct mm_struct *mm, long *budget)
++{
++	int placement = READ_ONCE(repl_main_placement);
++	unsigned int moved = 0;
++	struct repl_mains m = { .budget = budget ? *budget : LONG_MAX };
++	bool all;
++
++	if (placement != REPL_MAIN_BOUND &&
++	    placement != REPL_MAIN_DYNAMIC)
++		return true; /* no home: mains stay where the placement put them */
++
++	INIT_LIST_HEAD(&m.list);
++	lru_add_drain_all(); /* recent folios onto the LRU, to be isolated */
++	all = !repl_walk_window(mm, &repl_main_ops, &m);
++	if (migrate_pages(&m.list, repl_move_alloc, NULL,
++			  mm->repl->main_nid,
++			  MIGRATE_SYNC, MR_NUMA_MISPLACED, &moved)) {
++		putback_movable_pages(&m.list);
++		all = false;
++	}
++	/* only the mains that moved cost a copy: the rest stays for the sharers */
++	if (budget)
++		*budget -= moved;
++	return all;
++}
++
++/* remote sharers of main go: the next read on their node copies */
++static long repl_unshare_page(struct vm_area_struct *vma, unsigned long addr,
++			      pte_t *mainp)
++{
++	struct mm_struct *mm = vma->vm_mm;
++	pte_t *ptep, pte, main = ptep_get(mainp);
++	unsigned long pfn = pte_pfn(main);
++	bool uptodate = false;
++	long dropped = 0;
++	int nid;
++
++	for_each_repl_pte(mm, addr, mm->pgd, nid, ptep) {
++		pte = ptep_get(ptep);
++		if (!(nid != pfn_to_nid(pfn) && pte_present(pte) &&
++		      pte_pfn(pte) == pfn))
++			continue;
++		trace_repl_unshare(nid, addr, pfn);
++		uptodate |= repl_pte_uptodate(pte);
++		if (pte_dirty(ptep_get_and_clear(mm, addr, ptep)))
++			folio_mark_dirty(pfn_folio(pfn));
++		dropped++;
++	}
++	/* a dropped sharer kept main's page up to date: main's pte says so */
++	if (uptodate && repl_pte_rdprotected(main))
++		set_pte_at(mm, addr, mainp,
++			   pte_wrprotect(repl_pte_rdunprotect(main, vma)));
++
++	return dropped;
++}
++
++/* a table of mains under its lock: flushed before a dropped sharer can write */
++static int repl_unshare_pmd(pmd_t *pmd, unsigned long addr, unsigned long end,
++			    struct mm_walk *walk)
++{
++	long *budget = walk->private, dropped = 0;
++	unsigned long start = addr;
++	pte_t *table, *mainp, main;
++	spinlock_t *ptl;
++
++	table = pte_offset_map_lock(walk->mm, pmd, addr, &ptl);
++	if (!table)
++		return 0;
++	for (mainp = table; addr < end && dropped < *budget;
++	     addr += PAGE_SIZE, mainp++) {
++		main = ptep_get(mainp);
++		if (pte_present(main) && vm_normal_page(walk->vma, addr, main))
++			dropped += repl_unshare_page(walk->vma, addr, mainp);
++	}
++	if (dropped)
++		flush_tlb_range(walk->vma, start, end);
++	pte_unmap_unlock(table, ptl);
++	*budget -= dropped;
++	return *budget <= 0;
++}
++
++static const struct mm_walk_ops repl_unshare_ops = {
++	.pmd_entry = repl_unshare_pmd,
++	.walk_lock = PGWALK_RDLOCK,
++};
++
++/* sharers go, as many as memory can copy back */
++static bool repl_unshare(struct mm_struct *mm, long budget)
++{
++	return budget > 0 && !repl_walk_window(mm, &repl_unshare_ops, &budget);
++}
++
++/* main back home first, then the sharers that would read it remotely go */
++static void repl_restore(struct mm_struct *mm)
++{
++	long budget = repl_room(mm);
++	long share = budget / nodes_weight(mm->repl->nodes), left = share;
++	bool all;
++
++	if (!mm->repl->window)
++		return;
++	trace_repl_restore(mm->repl->main_nid, get_mm_rss(mm));
++	WRITE_ONCE(mm->repl->degraded, false);
++
++	all = repl_move_mains(mm, &left);
++	budget -= share - left;
++	if (!repl_unshare(mm, budget) || !all)
++		WRITE_ONCE(mm->repl->degraded, true);
++}
++
++/* coherence and cpu time since the last tick */
++static u64 repl_cost(struct mm_struct *mm, struct task_struct *p, u64 *cpu_ns)
++{
++	struct task_cputime ct;
++
++	thread_group_cputime(p, &ct);
++	*cpu_ns = ct.sum_exec_runtime - mm->repl->cpu_ns;
++	mm->repl->cpu_ns = ct.sum_exec_runtime;
++	return min_t(u64, atomic64_xchg(&mm->repl->cost_ns, 0), *cpu_ns);
++}
++
++/* an interval of 0 turns its pass off */
++static bool repl_due(unsigned long tick, unsigned int interval)
++{
++	return interval && !(tick % interval);
++}
++
++/* a budget: no page shares until every page should, or every page shares */
++#define REPL_HELD	(-1L)
++#define REPL_ALL	LONG_MAX
++
++/* pages worth sharing: coherence time over what a shared page loses in reads */
++static long repl_budget(struct mm_struct *mm, u64 cost_ns, u64 cpu_ns)
++{
++	u64 penalty_ns = (cpu_ns - cost_ns) * READ_ONCE(repl_read_penalty) / 100;
++	u64 pages = get_mm_rss(mm) / nodes_weight(mm->repl->nodes);
++	long sample = mm->repl->sample, budget;
++
++	if (!(READ_ONCE(repl_write_unreplication) && cost_ns && pages))
++		return 0;
++	if (cost_ns >= penalty_ns)
++		return REPL_ALL;
++	budget = cost_ns / max(penalty_ns / pages, 1);
++	return sample && budget >= sample ? REPL_ALL : budget;
++}
++
++/* reads lost to shared pages now cost more than the coherence they saved */
++static bool repl_share_failed(struct mm_repl *r, long budget)
++{
++	long before = r->budget;
++
++	if (before <= 0 || before == REPL_ALL || budget > before)
++		return false;
++	return atomic_long_read(&r->spent) + budget > before;
++}
++
++/* every interval, or at once when unreplication is turned off */
++static bool repl_retry_due(struct mm_repl *r)
++{
++	unsigned int interval = READ_ONCE(repl_write_retry_interval);
++
++	if (r->budget && !READ_ONCE(repl_write_unreplication))
++		return true;
++	if (!interval || ++r->ticks < interval)
++		return false;
++	r->ticks = 0;
++	return true;
++}
++
++/* shared pages copied back: a sample if every page shared, else all of them */
++static void repl_retry(struct mm_struct *mm, long budget)
++{
++	struct mm_repl *r = mm->repl;
++	long room = repl_room(mm);
++
++	r->sample = r->budget == REPL_ALL && READ_ONCE(repl_write_unreplication) ?
++			    atomic_long_read(&r->spent) / 16 : 0;
++	WRITE_ONCE(r->budget, budget);
++	if (!atomic_long_xchg(&r->spent, 0))
++		return;
++	if (r->sample)
++		room = min(r->sample * (nodes_weight(r->nodes) - 1), room);
++	repl_unshare(mm, room);
++}
++
++/* a budget counts once it held two ticks; once held, only every page */
++static void repl_update_budget(struct mm_repl *r, long budget)
++{
++	long held = min(budget, r->last);
++
++	if (r->budget != REPL_HELD || held == REPL_ALL)
++		WRITE_ONCE(r->budget, max(r->budget, held));
++	if (r->budget == REPL_ALL || r->ticks > 2)
++		r->sample = 0;
++}
++
++/* copies come back once no write shares a page and no retry relearns */
++static bool repl_restorable(struct mm_struct *mm)
++{
++	unsigned int interval = READ_ONCE(repl_write_retry_interval);
++	struct mm_repl *r = mm->repl;
++
++	return READ_ONCE(r->degraded) && !READ_ONCE(repl_pgtable_only) &&
++	       (!interval || r->ticks >= min(interval - 1, 3U)) &&
++	       r->budget != REPL_ALL && !r->sample && !atomic_long_read(&r->spent) &&
++	       repl_room(mm) > 0;
++}
++
++/* the next process from pid *nr krepld has work for, its task and mm held */
++static struct mm_struct *repl_next_mm(int *nr, struct task_struct **taskp)
++{
++	struct mm_struct *mm = NULL;
++	struct task_struct *p;
++	struct pid *pid;
++
++	rcu_read_lock();
++	while (!mm && (pid = find_ge_pid(*nr, &init_pid_ns))) {
++		*nr = pid_nr(pid) + 1;
++		p = pid_task(pid, PIDTYPE_TGID);
++		if (!p)
++			continue;
++		task_lock(p);
++		mm = p->mm;
++		if (mm && repl_has_pgds(mm) && mm->repl->window)
++			mmget(mm);
++		else
++			mm = NULL;
++		task_unlock(p);
++		if (mm)
++			*taskp = get_task_struct(p);
++	}
++	rcu_read_unlock();
++	return mm;
++}
++
++/* one process, one tick */
++static void repl_tick(struct mm_struct *mm, struct task_struct *p,
++		      unsigned long tick)
++{
++	struct mm_repl *r = mm->repl;
++	u64 cpu_ns, cost_ns = repl_cost(mm, p, &cpu_ns);
++	long budget = repl_budget(mm, cost_ns, cpu_ns);
++	bool failed = repl_share_failed(r, budget);
++
++	if (repl_retry_due(r)) {
++		repl_retry(mm, 0);
++	} else if (failed && r->share_failed) {
++		repl_retry(mm, REPL_HELD);
++	} else {
++		repl_update_budget(r, budget);
++		if (repl_due(tick, READ_ONCE(repl_restore_interval)) &&
++		    repl_restorable(mm))
++			repl_restore(mm);
++	}
++	r->share_failed = failed;
++	r->last = r->sample ? REPL_ALL : budget;
++	trace_repl_cost(cpu_ns ? div64_u64(cost_ns * 100, cpu_ns) : 0,
++			atomic_long_read(&r->spent), r->budget);
++}
++
++static int repl_restored(void *unused)
++{
++	unsigned long tick = 0;
++	struct task_struct *p;
++	struct mm_struct *mm;
++	int nr;
++
++	while (!kthread_should_stop()) {
++		schedule_timeout_idle(HZ);
++		tick++;
++		/* every process each tick: one must not hide the others */
++		for (nr = 1; (mm = repl_next_mm(&nr, &p)); mmput(mm)) {
++			repl_tick(mm, p, tick);
++			put_task_struct(p);
++		}
++	}
++
++	return 0;
++}
++
++static ssize_t restore_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct task_struct *task;
++	struct mm_struct *mm;
++	pid_t pid;
++	int ret = kstrtoint(buf, 10, &pid);
++
++	if (ret)
++		return ret;
++	task = find_get_task_by_vpid(pid);
++	if (!task)
++		return -ESRCH;
++	mm = get_task_mm(task);
++	put_task_struct(task);
++	if (!mm)
++		return -ESRCH;
++	if (repl_has_pgds(mm))
++		repl_restore(mm);
++	else
++		ret = -EINVAL;
++	mmput(mm);
++	return ret ?: count;
++}
++
++/* one pass per pmd: each node's pte table is mapped once, read in order */
++static void repl_stat_range(struct mm_struct *mm, unsigned long addr,
++			    unsigned long end, struct repl_stats *st)
++{
++	int nid, pnid, main_nid = mm->repl->main_nid;
++	pte_t *ptes[REPL_MAX_NODES], pte, main;
++	struct repl_stat *s;
++	unsigned long next, i, pfn;
++	pgd_t *pgd;
++
++	for (; addr < end; addr = next) {
++		next = pmd_addr_end(addr, end);
++		for_each_repl_pgd(mm, nid, pgd)
++			ptes[nid] = repl_pte_map(mm, pgd, addr);
++		for (i = 0; i < (next - addr) >> PAGE_SHIFT; i++) {
++			main = ptes[main_nid] ? ptep_get(ptes[main_nid] + i) :
++						__pte(0);
++			for_each_repl_pgd(mm, nid, pgd) {
++				pte = ptes[nid] ? ptep_get(ptes[nid] + i) :
++						  __pte(0);
++				if (!pte_present(pte) ||
++				    !pfn_valid(pte_pfn(pte)))
++					continue;
++				s = &st->node[nid];
++				s->local += pfn_to_nid(pte_pfn(pte)) == nid;
++				s->dirty += pte_dirty(pte);
++				s->young += !!pte_young(pte);
++				if (repl_pte_rdprotected(pte))
++					s->s++;
++				else if (pte_write(pte))
++					s->w++;
++				else
++					s->r++;
++
++				pfn = pte_pfn(pte);
++				pnid = pfn_to_nid(pfn);
++				if (nid != main_nid && pfn == pte_pfn(main)) {
++					s->shared++;
++					continue;
++				}
++				if (nid == main_nid)
++					st->main_on[pnid]++;
++				st->pages[pnid]++;
++				if (nid == main_nid &&
++				    pfn == folio_pfn(pfn_folio(pfn)))
++					st->orders[folio_order(
++						pfn_folio(pfn))]++;
++			}
++		}
++		for_each_repl_pgd(mm, nid, pgd)
++			if (ptes[nid])
++				pte_unmap(ptes[nid]);
++		cond_resched();
++	}
++}
++
++static void repl_stat_print(struct seq_file *m, struct mm_struct *mm,
++			    struct repl_stats *st)
++{
++	int nid, i, main_nid = mm->repl->main_nid;
++	unsigned long mapped;
++	struct repl_stat *s;
++	bool any = false;
++	char copies[16];
++	pgd_t *pgd;
++
++	seq_printf(m, "write budget: %ld/%ld\n",
++		   atomic_long_read(&mm->repl->spent), mm->repl->budget);
++	seq_puts(m, "main folios:");
++	for (i = 0; i < NR_PAGE_ORDERS; i++) {
++		if (!st->orders[i])
++			continue;
++		seq_printf(m, " %d:%lu", i, st->orders[i]);
++		any = true;
++	}
++	seq_puts(m, any ? "\n" : " none\n");
++	seq_printf(m, "%-9s %7s %7s %7s %7s %7s %7s %7s %7s | %7s %7s\n",
++		   "node", "write", "read", "stale", "dirty", "young", "local",
++		   "remote", "copies", "main", "pages");
++	for_each_repl_pgd(mm, nid, pgd) {
++		s = &st->node[nid];
++		mapped = s->w + s->r + s->s;
++		snprintf(copies, sizeof(copies), "%lu", mapped - s->shared);
++		seq_printf(
++			m,
++			"n%d%-7s %7lu %7lu %7lu %7lu %7lu %7lu %7lu %7s | %7lu %7lu\n",
++			nid, nid == main_nid ? " (main)" : "", s->w, s->r, s->s,
++			s->dirty, s->young, s->local, mapped - s->local,
++			nid == main_nid ? "-" : copies, st->main_on[nid],
++			st->pages[nid]);
++	}
++}
++
++void repl_stat_show(struct seq_file *m, struct mm_struct *mm)
++{
++	struct vm_area_struct *vma;
++	struct vma_iterator vmi;
++	struct repl_stats *st;
++
++	if (!(repl_has_pgds(mm) && mm->repl->window))
++		return;
++	st = kzalloc_obj(*st, GFP_KERNEL);
++	if (!st)
++		return;
++	mmap_read_lock(mm);
++	vma_iter_init(&vmi, mm, mm->repl->window);
++	for_each_vma_range(vmi, vma, mm->repl->window + PGDIR_SIZE)
++		if (vma->vm_ops != &repl_window_ops)
++			repl_stat_range(mm, vma->vm_start, vma->vm_end, st);
++	mmap_read_unlock(mm);
++	repl_stat_print(m, mm, st);
++	kfree(st);
++}
++
++static struct kobj_attribute restore_attr = __ATTR_WO(restore);
++
++static ssize_t main_placement_show(struct kobject *kobj,
++				   struct kobj_attribute *attr, char *buf)
++{
++	int i, len = 0;
++
++	for (i = 0; i < ARRAY_SIZE(repl_main_names); i++)
++		len += sysfs_emit_at(
++			buf, len,
++			i == READ_ONCE(repl_main_placement) ? "[%s] " : "%s ",
++			repl_main_names[i]);
++	buf[len - 1] = '\n';
++	return len;
++}
++
++static ssize_t main_placement_store(struct kobject *kobj,
++				    struct kobj_attribute *attr,
++				    const char *buf, size_t count)
++{
++	int i = sysfs_match_string(repl_main_names, buf);
++
++	if (i < 0)
++		return i;
++	WRITE_ONCE(repl_main_placement, i);
++	return count;
++}
++
++static struct kobj_attribute main_placement_attr = __ATTR_RW(main_placement);
++
++static ssize_t files_show(struct kobject *kobj, struct kobj_attribute *attr,
++			  char *buf)
++{
++	int i, len = 0;
++
++	mutex_lock(&repl_files_lock);
++	for (i = 0; i < ARRAY_SIZE(repl_files); i++)
++		if (repl_files[i][0])
++			len += sysfs_emit_at(buf, len, "%s\n", repl_files[i]);
++	mutex_unlock(&repl_files_lock);
++	return len;
++}
++
++static ssize_t files_store(struct kobject *kobj, struct kobj_attribute *attr,
++			   const char *buf, size_t count)
++{
++	ssize_t ret = count;
++	int i = 0;
++
++	mutex_lock(&repl_files_lock);
++	if (sysfs_streq(buf, "")) {
++		memset(repl_files, 0, sizeof(repl_files));
++		goto out;
++	}
++	while (i < ARRAY_SIZE(repl_files) && repl_files[i][0])
++		i++;
++	if (i == ARRAY_SIZE(repl_files)) {
++		ret = -ENOSPC;
++		goto out;
++	}
++	strscpy(repl_files[i], buf, sizeof(repl_files[i]));
++	strreplace(repl_files[i], '\n', '\0');
++out:
++	mutex_unlock(&repl_files_lock);
++	return ret;
++}
++
++static struct kobj_attribute files_attr = __ATTR_RW(files);
++
++#define REPL_ATTR(name, max)                                               \
++	static ssize_t name##_show(struct kobject *kobj,                   \
++				   struct kobj_attribute *attr, char *buf) \
++	{                                                                  \
++		return sysfs_emit(buf, "%u\n", READ_ONCE(repl_##name));    \
++	}                                                                  \
++	static ssize_t name##_store(struct kobject *kobj,                  \
++				    struct kobj_attribute *attr,           \
++				    const char *buf, size_t count)         \
++	{                                                                  \
++		unsigned int v;                                            \
++		int ret = kstrtouint(buf, 10, &v);                         \
++		if (ret)                                                   \
++			return ret;                                        \
++		if (v > (max))                                             \
++			return -EINVAL;                                    \
++		WRITE_ONCE(repl_##name, v);                                \
++		return count;                                              \
++	}                                                                  \
++	static struct kobj_attribute name##_attr = __ATTR_RW(name)
++
++REPL_ATTR(free_percent, 100);
++REPL_ATTR(restore_interval, UINT_MAX);
++REPL_ATTR(write_unreplication, 1);
++REPL_ATTR(read_penalty, 10000);
++REPL_ATTR(write_retry_interval, UINT_MAX);
++REPL_ATTR(pgtable_only, 1);
++
++static struct attribute *repl_attrs[] = {
++	&restore_attr.attr,	 &main_placement_attr.attr,
++	&free_percent_attr.attr, &restore_interval_attr.attr,
++	&files_attr.attr,	 &write_unreplication_attr.attr,
++	&read_penalty_attr.attr, &write_retry_interval_attr.attr,
++	&pgtable_only_attr.attr,
++	NULL,
++};
++static const struct attribute_group repl_attr_group = {
++	.name = "numa_replication",
++	.attrs = repl_attrs,
++};
++
++static int __init repl_init(void)
++{
++	int nid;
++
++	if (!repl_supported()) {
++		pr_info("off (5-level paging, PTI or > %d nodes)\n",
++			REPL_MAX_NODES);
++		return 0;
++	}
++
++	for (nid = 0; nid < REPL_MAX_NODES; nid++) {
++		repl_preferred_policy[nid] = (struct mempolicy){
++			.refcnt = ATOMIC_INIT(1), /* static: never freed */
++			.mode = MPOL_PREFERRED,
++			.nodes = nodemask_of_node(nid),
++			.home_node = NUMA_NO_NODE,
++		};
++		repl_bind_policy[nid] = repl_preferred_policy[nid];
++		repl_bind_policy[nid].mode = MPOL_BIND;
++	}
++
++	if (sysfs_create_group(mm_kobj, &repl_attr_group))
++		pr_err("sysfs registration failed\n");
++
++	if (IS_ERR(kthread_run(repl_restored, NULL, "krepld")))
++		pr_err("restore daemon failed\n");
++
++	return 0;
++}
++subsys_initcall(repl_init);
+diff --git a/mm/rmap.c b/mm/rmap.c
+index f3b21aaa34ee..e3b82a4042c9 100644
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -75,6 +75,7 @@
+ #include <linux/userfaultfd_k.h>
+ #include <linux/mm_inline.h>
+ #include <linux/oom.h>
++#include <linux/numa_replication.h>
+ 
+ #include <asm/tlb.h>
+ 
+@@ -914,6 +915,7 @@ struct folio_referenced_arg {
+ 	int referenced;
+ 	vma_flags_t vma_flags;
+ 	struct mem_cgroup *memcg;
++	struct repl_move *repl_move;
+ };
+ 
+ /*
+@@ -927,6 +929,12 @@ static bool folio_referenced_one(struct folio *folio,
+ 	int ptes = 0, referenced = 0;
+ 	unsigned int nr;
+ 
++	if (addr_is_replicated(vma->vm_mm, address)) {
++		repl_check_placement(vma, address, folio, pra->repl_move);
++		referenced += repl_test_clear_replica_young(vma, address, folio,
++							    pra->repl_move);
++	}
++
+ 	while (page_vma_mapped_walk(&pvmw)) {
+ 		address = pvmw.address;
+ 		nr = 1;
+@@ -998,6 +1006,10 @@ static bool folio_referenced_one(struct folio *folio,
+ 			WARN_ON_ONCE(1);
+ 		}
+ 
++		if (pvmw.pte && addr_is_replicated(vma->vm_mm, address) &&
++		    repl_replicas_young(vma, address, pvmw.pte, nr))
++			referenced++;
++
+ 		ptes += nr;
+ 		pra->mapcount -= nr;
+ 		/*
+@@ -1063,6 +1075,8 @@ static bool invalid_folio_referenced_vma(struct vm_area_struct *vma, void *arg)
+  * @is_locked: Caller holds lock on the folio.
+  * @memcg: target memory cgroup
+  * @vma_flags: A combination of all the vma->flags which referenced the folio.
++ * @repl_move: Set to the node a replicated main should move to, or
++ *                    NUMA_NO_NODE. May be NULL.
+  *
+  * Quick test_and_clear_referenced for all mappings of a folio,
+  *
+@@ -1070,12 +1084,14 @@ static bool invalid_folio_referenced_vma(struct vm_area_struct *vma, void *arg)
+  * the function bailed out due to rmap lock contention.
+  */
+ int folio_referenced(struct folio *folio, int is_locked,
+-		struct mem_cgroup *memcg, vma_flags_t *vma_flags)
++		     struct mem_cgroup *memcg, vma_flags_t *vma_flags,
++		     struct repl_move *repl_move)
+ {
+ 	bool we_locked = false;
+ 	struct folio_referenced_arg pra = {
+ 		.mapcount = folio_mapcount(folio),
+ 		.memcg = memcg,
++		.repl_move = repl_move,
+ 	};
+ 	struct rmap_walk_control rwc = {
+ 		.rmap_one = folio_referenced_one,
+@@ -1139,6 +1155,8 @@ static int page_vma_mkclean_one(struct page_vma_mapped_walk *pvmw)
+ 			 */
+ 			if (!pte_present(entry))
+ 				continue;
++			if (addr_is_replicated(vma->vm_mm, address))
++				repl_mkclean_main(vma, address, pte);
+ 			if (!pte_dirty(entry) && !pte_write(entry))
+ 				continue;
+ 
+@@ -1492,7 +1510,10 @@ static void __folio_set_anon(struct folio *folio, struct vm_area_struct *vma,
+ 	 */
+ 	anon_vma = (void *) anon_vma + FOLIO_MAPPING_ANON;
+ 	WRITE_ONCE(folio->mapping, (struct address_space *) anon_vma);
+-	folio->index = linear_anon_page_index(vma, address);
++	if (addr_is_replicated(vma->vm_mm, address))
++		folio->index = __linear_anon_page_index(vma, address);
++	else
++		folio->index = linear_anon_page_index(vma, address);
+ }
+ 
+ /**
+@@ -1963,6 +1984,8 @@ static inline unsigned int folio_unmap_pte_batch(struct folio *folio,
+ 		return 1;
+ 	if (!folio_test_large(folio))
+ 		return 1;
++	if (addr_is_replicated(vma->vm_mm, addr))
++		return 1;
+ 
+ 	/* We may only batch within a single VMA and a single page table. */
+ 	end_addr = pmd_addr_end(addr, vma->vm_end);
+@@ -2225,6 +2248,10 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
+ 	if (flags & TTU_SYNC)
+ 		pvmw.flags = PVMW_SYNC;
+ 
++	if (addr_is_replicated(mm, address) &&
++	    repl_unmap_replica(vma, address, folio))
++		return true;
++
+ 	/*
+ 	 * For THP, we have to assume the worse case ie pmd for invalidation.
+ 	 *
+@@ -2321,6 +2348,8 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
+ 		}
+ 
+ 		page = folio_page(folio, pfn - folio_pfn(folio));
++		if (addr_is_replicated(mm, address))
++			repl_unmap_main(vma, address, pvmw.pte);
+ 
+ 		if (likely(pte_present(pteval))) {
+ 			nr_pages = folio_unmap_pte_batch(folio, &pvmw, flags, pteval);
+@@ -2574,6 +2603,8 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
+ 		}
+ 
+ 		subpage = folio_page(folio, pfn - folio_pfn(folio));
++		if (addr_is_replicated(mm, address))
++			repl_migrate_start(vma, address, pvmw.pte);
+ 		anon_exclusive = folio_test_anon(folio) &&
+ 				 PageAnonExclusive(subpage);
+ 
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 848316eaa7f4..7b2cec721c9f 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -3372,6 +3372,7 @@ static ssize_t shmem_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ 			 * before reading the page on the kernel side.
+ 			 */
+ 			if (mapping_writably_mapped(mapping)) {
++				repl_read_folio(folio);
+ 				if (likely(!fallback_page_copy))
+ 					flush_dcache_folio(folio);
+ 				else
+@@ -3567,6 +3568,7 @@ static ssize_t shmem_file_splice_read(struct file *in, loff_t *ppos,
+ 			 * before reading the page on the kernel side.
+ 			 */
+ 			if (mapping_writably_mapped(mapping)) {
++				repl_read_folio(folio);
+ 				if (likely(!fallback_page_splice))
+ 					flush_dcache_folio(folio);
+ 				else
+diff --git a/mm/vma.c b/mm/vma.c
+index 6c35f0d775ab..e1802cb0f5c3 100644
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -3411,8 +3411,12 @@ int __vm_munmap(unsigned long start, size_t len, bool unlock)
+ 
+ 	if (mmap_write_lock_killable(mm))
+ 		return -EINTR;
++	if (repl_has_pgds(mm))
++		unlock = false;
+ 
+ 	ret = do_vmi_munmap(&vmi, mm, start, len, &uf, unlock);
++	if (!ret && repl_has_pgds(mm))
++		repl_window_refill(mm, start, start + PAGE_ALIGN(len));
+ 	if (ret || !unlock)
+ 		mmap_write_unlock(mm);
+ 
+diff --git a/mm/vma_internal.h b/mm/vma_internal.h
+index 4d300e7bbaf4..e3617ee66c23 100644
+--- a/mm/vma_internal.h
++++ b/mm/vma_internal.h
+@@ -47,6 +47,7 @@
+ #include <linux/uprobes.h>
+ #include <linux/userfaultfd_k.h>
+ #include <linux/pgtable.h>
++#include <linux/numa_replication.h>
+ 
+ #include <asm/current.h>
+ #include <asm/tlb.h>
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index f11491ee9ed5..56da91eb09b5 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -866,13 +866,14 @@ static bool lru_gen_set_refs(struct folio *folio, const vma_flags_t *vma_flags)
+ #endif /* CONFIG_LRU_GEN */
+ 
+ static enum folio_references folio_check_references(struct folio *folio,
+-						  struct scan_control *sc)
++						    struct scan_control *sc,
++						    struct repl_move *repl_move)
+ {
+ 	int referenced_ptes, referenced_folio;
+ 	vma_flags_t vma_flags;
+ 
+ 	referenced_ptes = folio_referenced(folio, 1, sc->target_mem_cgroup,
+-					   &vma_flags);
++					   &vma_flags, repl_move);
+ 
+ 	/*
+ 	 * The supposedly reclaimable folio was found to be in a VM_LOCKED vma.
+@@ -1078,6 +1079,9 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 		struct address_space *mapping;
+ 		struct folio *folio;
+ 		enum folio_references references = FOLIOREF_RECLAIM;
++		struct repl_move repl_move = {
++			.pressure = sc->priority < DEF_PRIORITY - 4,
++		};
+ 		bool dirty, writeback;
+ 		unsigned int nr_pages;
+ 
+@@ -1229,7 +1233,15 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 		}
+ 
+ 		if (!ignore_references)
+-			references = folio_check_references(folio, sc);
++			references = folio_check_references(folio, sc, &repl_move);
++
++    if (repl_move.main_folio && repl_move.main_folio != folio &&
++		    repl_migrate_misplaced(folio, &repl_move,
++					   references != FOLIOREF_RECLAIM)) {
++			/* moving main drops the copy on its new node */
++			nr_reclaimed += nr_pages;
++			continue;
++		}
+ 
+ 		switch (references) {
+ 		case FOLIOREF_ACTIVATE:
+@@ -2113,7 +2125,7 @@ static void shrink_active_list(unsigned long nr_to_scan,
+ 
+ 		/* Referenced or rmap lock contention: rotate */
+ 		if (folio_referenced(folio, 0, sc->target_mem_cgroup,
+-				     &vma_flags) != 0) {
++				     &vma_flags, NULL) != 0) {
+ 			/*
+ 			 * Identify referenced, file-backed active folios and
+ 			 * give them one more trip around the active list. So
+diff --git a/tools/testing/selftests/mm/Makefile b/tools/testing/selftests/mm/Makefile
+index 2d5366196e30..9d36d3e91d6a 100644
+--- a/tools/testing/selftests/mm/Makefile
++++ b/tools/testing/selftests/mm/Makefile
+@@ -7,6 +7,7 @@
+ 
+ LOCAL_HDRS += $(selfdir)/mm/local_config.h_gen $(top_srcdir)/mm/gup_test.h
+ LOCAL_HDRS += $(selfdir)/mm/mseal_helpers.h
++LOCAL_HDRS += $(selfdir)/mm/numa_replication_util.h
+ 
+ include local_config.mk
+ 
+@@ -104,6 +105,9 @@ TEST_GEN_FILES += guard-regions
+ TEST_GEN_FILES += merge
+ TEST_GEN_FILES += rmap
+ TEST_GEN_FILES += folio_split_race_test
++TEST_GEN_FILES += numa_replication
++TEST_GEN_FILES += numa_replication_fault
++TEST_GEN_FILES += numa_replication_mm
+ 
+ ifneq ($(ARCH),arm64)
+ TEST_GEN_FILES += soft-dirty
+@@ -173,6 +177,7 @@ TEST_PROGS += ksft_thp.sh
+ TEST_PROGS += ksft_userfaultfd.sh
+ TEST_PROGS += ksft_vma_merge.sh
+ TEST_PROGS += ksft_vmalloc.sh
++TEST_PROGS += ksft_numa_replication.sh
+ 
+ TEST_FILES := test_vmalloc.sh
+ TEST_FILES += test_hmm.sh
+diff --git a/tools/testing/selftests/mm/ksft_numa_replication.sh b/tools/testing/selftests/mm/ksft_numa_replication.sh
+new file mode 100755
+index 000000000000..69fa26e03104
+--- /dev/null
++++ b/tools/testing/selftests/mm/ksft_numa_replication.sh
+@@ -0,0 +1,4 @@
++#!/bin/sh -e
++# SPDX-License-Identifier: GPL-2.0
++
++./run_vmtests.sh -t numa_replication
+diff --git a/tools/testing/selftests/mm/numa_replication.c b/tools/testing/selftests/mm/numa_replication.c
+new file mode 100644
+index 000000000000..7afea8d39b87
+--- /dev/null
++++ b/tools/testing/selftests/mm/numa_replication.c
+@@ -0,0 +1,272 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <stdio.h>
++#include <sys/mman.h>
++#include <sys/wait.h>
++
++#include "numa_replication_util.h"
++
++#define SZ (2UL << 20)
++#define WINDOW_SIZE (1UL << 39) /* one PGD entry, 4-level paging */
++static unsigned long window;
++
++/* end of the [repl] piece containing addr, 0 if none */
++static unsigned long placeholder_at(unsigned long addr)
++{
++	unsigned long s, e, end = 0;
++	char line[256];
++	FILE *f = fopen("/proc/self/maps", "r");
++
++	while (fgets(line, sizeof(line), f))
++		if (sscanf(line, "%lx-%lx", &s, &e) == 2 && addr >= s &&
++		    addr < e && strstr(line, "[repl]"))
++			end = e;
++	fclose(f);
++	return end;
++}
++
++static void dump_maps(bool window_only)
++{
++	unsigned long s, e;
++	char line[256];
++	FILE *f = fopen("/proc/self/maps", "r");
++
++	ksft_print_msg("[vma list (%s)]\n", window_only ? "window" : "all");
++	while (fgets(line, sizeof(line), f))
++		if (sscanf(line, "%lx-%lx", &s, &e) == 2 &&
++		    (!window_only || (e > window && s < window + WINDOW_SIZE)))
++			ksft_print_msg("%s", line);
++	fclose(f);
++}
++
++static void check_window_whole(int test)
++{
++	if (placeholder_at(window) == window + WINDOW_SIZE)
++		return;
++	dump_maps(true);
++	ksft_exit_fail_msg("test %d left the window fragmented\n", test);
++}
++
++static void vma_result(int ok, const char *name)
++{
++	if (!ok)
++		dump_maps(false);
++	ksft_test_result(ok, "%s", name);
++}
++
++static unsigned long mmap_repl(size_t len)
++{
++	return (unsigned long)mmap(NULL, len, PROT_READ | PROT_WRITE,
++				   MAP_PRIVATE | MAP_ANONYMOUS | MAP_REPL, -1,
++				   0);
++}
++
++static int in_window(unsigned long p)
++{
++	return p >= window && p < window + WINDOW_SIZE;
++}
++
++static int child_mmap(int fd)
++{
++	int status;
++	pid_t pid = fork();
++	void *p;
++
++	if (pid == 0) {
++		p = mmap(NULL, SZ, PROT_READ, MAP_SHARED, fd, 0);
++		_exit(p == MAP_FAILED ? errno : in_window((unsigned long)p));
++	}
++	waitpid(pid, &status, 0);
++	return WEXITSTATUS(status);
++}
++
++static void test_cannot_opt_out(void)
++{
++	ksft_test_result(repl_write("0") == -EPERM, "cannot opt out\n");
++}
++
++static void test_window_aligned(void)
++{
++	vma_result(window % WINDOW_SIZE == 0, "window is pgd aligned\n");
++}
++
++static void test_hint_lands_outside(void)
++{
++	void *p = mmap((void *)(window + 4096), 4096, PROT_READ,
++		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++
++	vma_result(p != MAP_FAILED && !in_window((unsigned long)p),
++		   "hint in window lands outside\n");
++	munmap(p, 4096);
++}
++
++static void test_fork(void)
++{
++	unsigned long a = mmap_repl(SZ);
++	int status;
++	pid_t pid = fork();
++
++	if (pid == 0)
++		_exit(placeholder_at(window) ||
++		      msync((void *)a, SZ, MS_ASYNC) == 0);
++	waitpid(pid, &status, 0);
++	vma_result(WEXITSTATUS(status) == 0,
++		   "fork child has no window and no MAP_REPL mapping\n");
++	munmap((void *)a, SZ);
++}
++
++static void test_repl_contiguous(void)
++{
++	unsigned long a = mmap_repl(SZ), b = mmap_repl(SZ);
++
++	vma_result(in_window(a) && b == a + SZ,
++		   "MAP_REPL mappings are contiguous in window\n");
++	munmap((void *)a, SZ);
++	munmap((void *)b, SZ);
++}
++
++static void test_hole(void)
++{
++	unsigned long a = mmap_repl(SZ), b = mmap_repl(SZ), c = mmap_repl(SZ),
++		      big, small;
++	int refilled;
++
++	munmap((void *)b, SZ);
++	refilled = placeholder_at(b);
++	big = mmap_repl(2 * SZ);
++	small = mmap_repl(SZ / 2);
++	vma_result(
++		refilled && big != b && small == b &&
++			placeholder_at(b + SZ / 2),
++		"hole is refilled, skipped when too small, reused when it fits\n");
++	munmap((void *)a, SZ);
++	munmap((void *)c, SZ);
++	munmap((void *)big, 2 * SZ);
++	munmap((void *)small, SZ / 2);
++}
++
++static void test_holes_merge(void)
++{
++	unsigned long a = mmap_repl(SZ), b = mmap_repl(SZ), c = mmap_repl(SZ),
++		      d = mmap_repl(SZ), e;
++
++	munmap((void *)b, SZ);
++	munmap((void *)c, SZ);
++	e = mmap_repl(2 * SZ);
++	vma_result(e == b, "two adjacent holes become one placeholder\n");
++	munmap((void *)a, SZ);
++	munmap((void *)d, SZ);
++	munmap((void *)e, 2 * SZ);
++}
++
++static void test_mremap_refused(void)
++{
++	unsigned long a = mmap_repl(SZ);
++	void *p = mremap((void *)a, SZ, 2 * SZ, MREMAP_MAYMOVE);
++
++	vma_result(p == MAP_FAILED && errno == EFAULT && !placeholder_at(a),
++		   "mremap of a window mapping is refused\n");
++	munmap((void *)a, SZ);
++}
++
++static void test_eligible(void)
++{
++	int fd = test_file(SZ), priv_fd = test_file(SZ);
++	unsigned long anon = mmap_repl(SZ);
++	unsigned long shared = (unsigned long)mmap(
++		NULL, SZ, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_REPL, fd, 0);
++	unsigned long priv =
++		(unsigned long)mmap(NULL, SZ, PROT_READ | PROT_WRITE,
++				    MAP_PRIVATE | MAP_REPL, priv_fd, 0);
++
++	vma_result(
++		in_window(anon) && in_window(shared) && !in_window(priv),
++		"private anon and shared file in window, private file out\n");
++	munmap((void *)anon, SZ);
++	munmap((void *)shared, SZ);
++	munmap((void *)priv, SZ);
++	close(fd);
++	close(priv_fd);
++}
++
++static void test_registered(void)
++{
++	const char *files = "/sys/kernel/mm/numa_replication/files";
++	unsigned long in, out;
++	char path[256];
++	int fd;
++
++	snprintf(path, sizeof(path), "%s/repl_registered",
++		 getenv("REPL_TEST_DIR") ?: "/tmp");
++	fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
++	ftruncate(fd, SZ);
++
++	write_file(files, "repl_registered");
++	in = (unsigned long)mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_SHARED,
++				 fd, 0);
++	munmap((void *)in, SZ);
++	write_file(files, "\n");
++	out = (unsigned long)mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_SHARED,
++				  fd, 0);
++
++	vma_result(in_window(in) && !in_window(out),
++		   "a registered file goes in the window without MAP_REPL\n");
++	munmap((void *)out, SZ);
++	close(fd);
++	unlink(path);
++}
++
++static void test_file_alone(void)
++{
++	int fd = test_file(SZ), outside, busy, plain;
++	void *first, *repl, *other;
++
++	first = mmap(NULL, SZ, PROT_READ, MAP_SHARED, fd, 0);
++	repl = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_REPL, fd,
++		    0);
++	outside = repl != MAP_FAILED && !in_window((unsigned long)repl);
++	munmap(repl, SZ);
++	munmap(first, SZ);
++
++	repl = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_REPL, fd,
++		    0);
++	other = mmap(NULL, SZ, PROT_READ, MAP_PRIVATE, fd, 0);
++	if (other != MAP_FAILED)
++		munmap(other, SZ);
++	busy = child_mmap(fd) == EBUSY;
++	munmap(repl, SZ);
++	plain = child_mmap(fd) == 0;
++
++	vma_result(outside && in_window((unsigned long)repl) &&
++			   other == MAP_FAILED && busy && plain,
++		   "a file in the window is its only mapping\n");
++	close(fd);
++}
++
++static void (*tests[])(void) = {
++	test_cannot_opt_out, test_window_aligned,  test_hint_lands_outside,
++	test_fork,	     test_repl_contiguous, test_hole,
++	test_holes_merge,    test_mremap_refused,  test_eligible,
++	test_registered,     test_file_alone,
++};
++
++int main(int argc, char **argv)
++{
++	unsigned long w;
++	int i;
++
++	repl_reexec(argv);
++	ksft_print_header();
++	for (w = 0; w < (128UL << 40); w += WINDOW_SIZE)
++		if (placeholder_at(w))
++			window = w;
++	if (!window)
++		ksft_exit_fail_msg("no [repl] in /proc/self/maps\n");
++
++	ksft_set_plan(ARRAY_SIZE(tests));
++	for (i = 0; i < ARRAY_SIZE(tests); i++) {
++		tests[i]();
++		check_window_whole(i + 1);
++	}
++	ksft_finished();
++}
+diff --git a/tools/testing/selftests/mm/numa_replication_fault.c b/tools/testing/selftests/mm/numa_replication_fault.c
+new file mode 100644
+index 000000000000..ab08e12c64c0
+--- /dev/null
++++ b/tools/testing/selftests/mm/numa_replication_fault.c
+@@ -0,0 +1,504 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * NUMA replication fault path: every node reads the last write, whoever
++ * made it, alone or with many threads.
++ */
++
++#include <pthread.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include "numa_replication_util.h"
++
++#define PER_NODE 2
++#define MAX_THREADS (MAX_NODES * PER_NODE)
++#define STRESS_ITERS 20000
++
++static pthread_barrier_t start;
++static char *shared;
++static int threads, stop;
++static int stress_pages, *final; /* final[t * stress_pages + page] */
++static int threads, stop;
++
++/*
++ * Steps: "w1" node 1 writes, "rL" the last node reads, "r*" every node reads.
++ * Node 0 holds the main tree. Every read must see the last write, and for a
++ * file the page cache must hold it after munmap.
++ *
++ * w0 r*                 main first: a copy on every other node
++ * r* w1 r* wL wL w0 r*  read-only first touch, then the writer moves
++ *                       replica -> replica -> main; a repeated write
++ *                       does not fault
++ * wL r1 w1 rL w0 r*     a replica first: main's page lands on L, which
++ *                       shares it; w1 makes both stale at once; w0 finds
++ *                       the shared page already refreshed by L
++ * rL r1 w1 rL wL r1 w1  node 0 never touches the page; the last write
++ *                       lives only in node 1's copy until munmap syncs it
++ *
++ * "m1" moves main's pages to node 1, its tree stays on node 0:
++ * r0 mL wL m0 r* wL r*  L writes main's page through its sharer pte,
++ *                       keeps it through the move and writes again
++ * r* w0 m1 w0 r* w1 r*  writable main lands on node 1's stale copy, which
++ *                       goes; node 1 then shares main and writes through it
++ * w0 r* wL m1 r* w0 r*  stale main refreshed from L, lands on node 1
++ *
++ * "x1" reclaims node 1:
++ * w0 r* x1 r*           node 1's replica is dropped, node 1 refaults it
++ * w0 r* w1 x1 r*        node 1's replica holds the last write: main takes
++ *                       it before the replica goes
++ */
++static const char *const protocols[] = {
++	"w0 r*",
++	"r* w1 r* wL wL w0 r*",
++	"wL r1 w1 rL w0 r*",
++	"rL r1 w1 rL wL r1 w1",
++	/* with migration */
++	"r0 mL wL m0 r* w1 r*",
++	"r* w0 m1 w0 r* w1 r*",
++	"w0 r* wL m1 r* w0 r*",
++	/* with reclaim */
++	"w0 r* x1 r*",
++	"w0 r* w1 x1 r*",
++};
++
++static int file_holds(int fd, char want)
++{
++	unsigned long i;
++	char got;
++
++	for (i = 0; i < sz; i += PAGE) {
++		if (pread(fd, &got, 1, i) == 1 && got == want)
++			continue;
++		ksft_print_msg("file page %lu: got %d want %d\n", i / PAGE, got,
++			       want);
++		return 0;
++	}
++	return 1;
++}
++
++static int test_protocol(const struct backing *b, const char *steps)
++{
++	char val = 0, *p;
++	int fd, ok;
++
++	p = map(b, sz, &fd);
++	ok = run_steps(p, steps, &val);
++	munmap(p, sz);
++	if (fd >= 0) {
++		ok = ok && file_holds(fd, val);
++		close(fd);
++	}
++	return ok;
++}
++
++/* thread @t owns int @t of every stress page, the others only read it */
++static int slot_get(int page, int t)
++{
++	return __atomic_load_n((int *)(shared + page * PAGE) + t,
++			       __ATOMIC_RELAXED);
++}
++
++static void slot_set(int page, int t, int v)
++{
++	__atomic_store_n((int *)(shared + page * PAGE) + t, v,
++			 __ATOMIC_RELAXED);
++}
++
++static int alloc_check(void)
++{
++	char *q = mmap(NULL, 4 * PAGE, PROT_READ | PROT_WRITE,
++		       MAP_PRIVATE | MAP_ANONYMOUS | MAP_REPL, -1, 0);
++	int ok;
++
++	if (q == MAP_FAILED)
++		return 0;
++	ok = !q[0];
++	q[0] = 1;
++	ok &= q[0] == 1;
++	munmap(q, 4 * PAGE);
++	return ok;
++}
++
++/* threads read, write and allocate; final[]/last[] are [page * threads + t] */
++static void *stresser(void *arg)
++{
++	int t = (long)arg, it, page, s, v;
++	int *last = calloc(stress_pages * threads, sizeof(*last));
++	unsigned int seed = t;
++	void *ret = (void *)1;
++
++	run_on_node(t % nodes);
++	pthread_barrier_wait(&start);
++	for (it = 0; it < STRESS_ITERS && ret; it++) {
++		if (!(it % 256) && !alloc_check()) {
++			ksft_print_msg("thread %d: fresh region broken\n", t);
++			ret = NULL;
++			break;
++		}
++		page = rand_r(&seed) % stress_pages;
++		if (!(rand_r(&seed) % 4)) {
++			slot_set(page, t, ++final[page * threads + t]);
++			continue;
++		}
++		/* one writer per slot: a value going back is a stale copy */
++		for (s = 0; s < threads; s++) {
++			v = slot_get(page, s);
++			if (v >= last[page * threads + s]) {
++				last[page * threads + s] = v;
++				continue;
++			}
++			ksft_print_msg(
++				"thread %d page %d slot %d: %d after %d\n", t,
++				page, s, v, last[page * threads + s]);
++			ret = NULL;
++			break;
++		}
++	}
++	free(last);
++	return ret;
++}
++
++/* main's pages tour the nodes while the stressers fault on them */
++static void *migrator(void *arg)
++{
++	unsigned long n, moved = 0;
++
++	for (n = 0; !__atomic_load_n(&stop, __ATOMIC_RELAXED); n++)
++		moved += migrate_main(shared, stress_pages * PAGE, n % nodes);
++	ksft_print_msg("%lu pages migrated\n", moved);
++	return (void *)moved;
++}
++
++/* reclaim nodes @first.. in turn until stopped, and report what it unmapped */
++static void reclaim_nodes(int first, const char *what)
++{
++	int unmap_main = event_open("repl_unmap_main");
++	int unmap_replica = event_open("repl_unmap_replica");
++	unsigned long n;
++
++	for (n = 0; !__atomic_load_n(&stop, __ATOMIC_RELAXED); n++)
++		reclaim_node(first + n % (nodes - first), what);
++	ksft_print_msg("%ld main and %ld replica pages unmapped\n",
++		       event_count(unmap_main), event_count(unmap_replica));
++}
++
++/* every node in turn: replicas and mains alike */
++static void *reclaim_all(void *arg)
++{
++	reclaim_nodes(0, "64M");
++	return (void *)1;
++}
++
++/* replica nodes only, file LRU only: that is where replicas are */
++static void *reclaim_replicas(void *arg)
++{
++	reclaim_nodes(1, "1G swappiness=0");
++	return (void *)1;
++}
++
++/* restore passes back to back, under the writers and krepld's retries */
++static void *rereplicator(void *arg)
++{
++	unsigned long n;
++	char pid[16];
++
++	snprintf(pid, sizeof(pid), "%d", getpid());
++	for (n = 0; !__atomic_load_n(&stop, __ATOMIC_RELAXED); n++)
++		write_file(REPL_SYSFS "restore", pid);
++	ksft_print_msg("%lu restore passes\n", n);
++	return (void *)1;
++}
++
++static int stress(const struct backing *b, void *(*background)(void *))
++{
++	pthread_t th[MAX_THREADS], bg;
++	int t, n, page, fd, ok = 1;
++	void *ret;
++
++	threads = nodes * PER_NODE;
++	stress_pages = getenv("REPL_SZ") ? sz / PAGE : 16;
++	sync();
++	write_file("/proc/sys/vm/drop_caches", "1");
++	final = calloc(stress_pages * threads, sizeof(*final));
++	shared = map(b, stress_pages * PAGE, &fd);
++	stop = 0;
++	pthread_barrier_init(&start, NULL, threads);
++
++	run_on_node(0);
++	for (page = 0; page < stress_pages; page++)
++		(void)slot_get(page, 0);
++
++	for (t = 0; t < threads; t++)
++		pthread_create(&th[t], NULL, stresser, (void *)(long)t);
++	if (background)
++		pthread_create(&bg, NULL, background, NULL);
++	for (t = 0; t < threads; t++) {
++		pthread_join(th[t], &ret);
++		ok &= ret != NULL;
++	}
++	if (background) {
++		__atomic_store_n(&stop, 1, __ATOMIC_RELAXED);
++		pthread_join(bg, &ret);
++		ok &= ret != NULL;
++	}
++	pthread_barrier_destroy(&start);
++	print_stat("stress");
++
++	/* every node must read each thread's last write */
++	for (n = 0; ok && n < nodes; n++) {
++		run_on_node(n);
++		for (page = 0; page < stress_pages; page++)
++			for (t = 0; t < threads; t++) {
++				if (slot_get(page, t) ==
++				    final[page * threads + t])
++					continue;
++				ksft_print_msg(
++					"node %d page %d slot %d: %d, want %d\n",
++					n, page, t, slot_get(page, t),
++					final[page * threads + t]);
++				ok = 0;
++				goto out;
++			}
++	}
++out:
++	unmap(shared, stress_pages * PAGE, fd);
++	free(final);
++	return ok;
++}
++
++static int test_stress(const struct backing *b, const char *name)
++{
++	return stress(b, NULL);
++}
++
++static int test_stress_migrate(const struct backing *b, const char *name)
++{
++	return stress(b, migrator);
++}
++
++static int test_stress_reclaim(const struct backing *b, const char *name)
++{
++	return stress(b, reclaim_all);
++}
++
++static int test_stress_reclaim_replicas(const struct backing *b,
++					const char *name)
++{
++	return stress(b, reclaim_replicas);
++}
++
++static int test_stress_dynamic(const struct backing *b, const char *name)
++{
++	int ok;
++
++	set_placement("dynamic");
++	ok = stress(b, reclaim_all);
++	set_placement("bound");
++	return ok;
++}
++
++/* penalty 0: any coherence cost lets every written page share, between two retries */
++static void unrepl_knobs(int on)
++{
++	write_file(REPL_SYSFS "write_unreplication", on ? "1" : "0");
++	write_file(REPL_SYSFS "read_penalty", on ? "0" : "100");
++	write_file(REPL_SYSFS "write_retry_interval", on ? "2" : "60");
++	if (!on)
++		sleep(2); /* krepld takes the budget back */
++}
++
++/* @steps twice a second for @secs seconds: every krepld tick sees one */
++static int repeat(char *p, const char *steps, char *val, int secs)
++{
++	int n;
++
++	for (n = 0; n < secs * 2; n++) {
++		if (!run_steps(p, steps, val))
++			return 0;
++		usleep(500000);
++	}
++	return 1;
++}
++
++/* a run costs coherence: from then on its writes share under the retries */
++static int test_stress_unrepl(const struct backing *b, const char *name)
++{
++	int unreplicated, runs, ok = 1;
++	long n = 0;
++
++	unrepl_knobs(1);
++	for (runs = 0; ok && !n && runs < 64; runs++) {
++		unreplicated = event_open("repl_unreplicate");
++		ok = stress(b, rereplicator);
++		n = event_count(unreplicated);
++	}
++	unrepl_knobs(0);
++	ksft_print_msg("%ld pages unreplicated\n", n);
++	return ok && n > 0;
++}
++
++/* node 0 holds main, node L touches first */
++static int want_node(const struct backing *b, const char *mode, char *page,
++		     unsigned long i)
++{
++	if (!strcmp(mode, "bound"))
++		return 0;
++	if (!strcmp(mode, "first_touch"))
++		return nodes - 1;
++	return (b->file ? i : (unsigned long)page / PAGE) % nodes;
++}
++
++static int test_main_placement(const struct backing *b, const char *mode)
++{
++	unsigned long i, n = sz / PAGE;
++	void **pages = malloc(n * sizeof(*pages));
++	int *status = malloc(n * sizeof(*status));
++	char val = 0, *p;
++	int fd, ok;
++
++	set_placement(mode);
++	p = map(b, sz, &fd);
++	/* readahead would place neighbours together */
++	madvise(p, sz, MADV_RANDOM);
++	ok = run_steps(p, "wL r*", &val);
++	for (i = 0; i < n; i++)
++		pages[i] = p + i * PAGE;
++	/* no target nodes: move_pages only reports the node of main's pages */
++	ok = ok && !syscall(SYS_move_pages, 0, n, pages, NULL, status, 0);
++	for (i = 0; ok && i < n; i++) {
++		if (status[i] == want_node(b, mode, pages[i], i))
++			continue;
++		ksft_print_msg("%s page %lu: node %d, want %d\n", mode, i,
++			       status[i], want_node(b, mode, pages[i], i));
++		ok = 0;
++	}
++	unmap(p, sz, fd);
++	free(pages);
++	free(status);
++	set_placement("bound");
++	return ok;
++}
++
++/* dynamic with no room anywhere: new mains go to their interleave home */
++static int test_dynamic_full(const struct backing *b, const char *name)
++{
++	const char *knob = "/sys/kernel/mm/numa_replication/free_percent";
++	int ok;
++
++	write_file(knob, "100");
++	ok = test_main_placement(b, "dynamic");
++	write_file(knob, "10");
++	return ok;
++}
++
++/* main's pages sit where @mode puts them */
++static int mains_at(const struct backing *b, char *p, const char *mode)
++{
++	unsigned long i, n = sz / PAGE;
++	void **pages = malloc(n * sizeof(*pages));
++	int *status = malloc(n * sizeof(*status));
++	int ok;
++
++	for (i = 0; i < n; i++)
++		pages[i] = p + i * PAGE;
++	/* no target nodes: move_pages only reports the node of main's pages */
++	ok = !syscall(SYS_move_pages, 0, n, pages, NULL, status, 0);
++	for (i = 0; ok && i < n; i++) {
++		if (status[i] == want_node(b, mode, pages[i], i))
++			continue;
++		ksft_print_msg("%s page %lu: node %d, want %d\n", mode, i,
++			       status[i], want_node(b, mode, pages[i], i));
++		ok = 0;
++	}
++	free(pages);
++	free(status);
++	return ok;
++}
++
++/* every node reads its own pages: nothing mapped remotely */
++static int all_local(void)
++{
++	FILE *f = fopen("/proc/self/numa_repl_stat", "r");
++	unsigned long w, r, s, dirty, young, local, remote;
++	char line[256], *p;
++	int nid, ok = 1;
++
++	if (!f)
++		return 0;
++	while (fgets(line, sizeof(line), f)) {
++		if (sscanf(line, "n%d", &nid) != 1)
++			continue;
++		/* columns start after the node name, and "(main)" on main's row */
++		p = strstr(line, "(main)");
++		p = p ? p + 6 : line + strcspn(line, " ");
++		if (sscanf(p, "%lu %lu %lu %lu %lu %lu %lu", &w, &r, &s, &dirty,
++			   &young, &local, &remote) == 7 &&
++		    remote) {
++			ksft_print_msg("n%d: %lu pages mapped remotely\n", nid,
++				       remote);
++			ok = 0;
++		}
++	}
++	fclose(f);
++	return ok;
++}
++
++/* two nodes write: shared, mains spread. Reads only: a retry holds, mains home */
++static int test_unrepl(const struct backing *b, const char *name)
++{
++	char val = 0, *p;
++	int fd, ok;
++
++	unrepl_knobs(1);
++	write_file(REPL_SYSFS "write_retry_interval", "0");
++	p = map(b, sz, &fd);
++	madvise(p, sz, MADV_RANDOM);
++	/* m0: new pages leave the per-cpu batches, where nothing can move them */
++	ok = run_steps(p, "w0 m0", &val) &&
++	     repeat(p, "w0 w1 r*", &val, 5) && mains_at(b, p, "interleave");
++	write_file(REPL_SYSFS "write_retry_interval", "2");
++	ok = ok && repeat(p, "r*", &val, 5) && mains_at(b, p, "bound") &&
++	     repeat(p, "r*", &val, 1) && all_local();
++	unmap(p, sz, fd);
++	unrepl_knobs(0);
++	return ok;
++}
++
++/* writes no other node reads share nothing */
++static int test_unrepl_local(const struct backing *b, const char *name)
++{
++	char val = 0, *p;
++	int fd, ok;
++
++	unrepl_knobs(1);
++	p = map(b, sz, &fd);
++	ok = repeat(p, "r1 w1", &val, 6) && all_local();
++	unmap(p, sz, fd);
++	unrepl_knobs(0);
++	return ok;
++}
++
++int main(int argc, char **argv)
++{
++	unsigned int b, i;
++
++	repl_test_init(argc, argv);
++	ksft_set_plan(ARRAY_SIZE(backings) * (12 + ARRAY_SIZE(protocols)));
++	for (b = 0; b < ARRAY_SIZE(backings); b++) {
++		for (i = 0; i < ARRAY_SIZE(protocols); i++)
++			run(test_protocol, &backings[b], protocols[i]);
++		run(test_stress, &backings[b], "stress");
++		run(test_stress_migrate, &backings[b], "stress: migrate");
++		run(test_stress_reclaim, &backings[b], "stress: reclaim");
++		run(test_stress_reclaim_replicas, &backings[b],
++		    "stress: reclaim replicas");
++		run(test_stress_dynamic, &backings[b], "stress: dynamic");
++		run(test_stress_unrepl, &backings[b], "stress: unrepl");
++		run(test_dynamic_full, &backings[b], "dynamic: no room");
++		run(test_main_placement, &backings[b], "bound");
++		run(test_main_placement, &backings[b], "first_touch");
++		run(test_main_placement, &backings[b], "interleave");
++		run(test_unrepl, &backings[b], "unrepl");
++		run(test_unrepl_local, &backings[b], "unrepl: local");
++	}
++	ksft_finished();
++}
+diff --git a/tools/testing/selftests/mm/numa_replication_mm.c b/tools/testing/selftests/mm/numa_replication_mm.c
+new file mode 100644
+index 000000000000..ea3929fd359b
+--- /dev/null
++++ b/tools/testing/selftests/mm/numa_replication_mm.c
+@@ -0,0 +1,483 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * NUMA replication against mm paths that move or bypass main's page:
++ * write() on a mapped file, truncation, pageout and compaction
++ */
++
++#include <sys/vfs.h>
++#include <linux/magic.h>
++
++#include "numa_replication_util.h"
++
++/*
++ * "|": fsync, then storage holds the last write
++ * rL r1 w1 | w1 m1 | w0  copy synced, untouched main; writer refaults after
++ *                        the clean; stale main migrates; main writes last
++ * r0 mL wL | wL          L shares main's page and writes it, again after clean
++ */
++static const char *const writebacks[] = {
++	"writeback: rL r1 w1 | w1 m1 | w0",
++	"writeback: r0 mL wL | wL",
++};
++
++/*
++ * pwrite sets byte 1 of every page behind the page tables: every node must
++ * read it next to the last mmap write in byte 0
++ * r*           main clean and up to date: copies only go stale
++ * r* mL rL w1  L shares main, node 1's copy holds the last write: main is
++ *              synced from it first
++ */
++static const char *const pwrites[] = {
++	"pwrite: r*",
++	"pwrite: r* mL rL w1",
++};
++
++/*
++ * main clean in the swap cache, written through a sharer: only the sharer's
++ * pte is dirty, and main must still reach swap at the next pageout
++ * r1 w1     the sharer goes at the pageout
++ * r1 w1 m0  the migration re-points the sharer first
++ */
++static const char *const sharer_writes[] = {
++	"sharer write: r1 w1",
++	"sharer write: r1 w1 m0",
++};
++
++/* pagemap bit 63: main's pte maps a page in memory */
++static int main_resident(char *p)
++{
++	unsigned long long e = 0;
++	int fd = open("/proc/self/pagemap", O_RDONLY);
++
++	if (fd >= 0) {
++		pread(fd, &e, sizeof(e), (unsigned long)p / PAGE * sizeof(e));
++		close(fd);
++	}
++	return e >> 63;
++}
++
++/* storage, read with O_DIRECT behind the page cache, holds @want */
++static int disk_holds(int fd, char want)
++{
++	char path[32], *buf;
++	unsigned long i;
++	int dfd, ok = 1;
++
++	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
++	dfd = open(path, O_RDONLY | O_DIRECT);
++	if (dfd < 0 || posix_memalign((void **)&buf, PAGE, PAGE))
++		return 0;
++	for (i = 0; ok && i < sz; i += PAGE) {
++		ok = pread(dfd, buf, PAGE, i) == PAGE && buf[0] == want;
++		if (!ok)
++			ksft_print_msg("disk page %lu: got %d want %d\n",
++				       i / PAGE, buf[0], want);
++	}
++	free(buf);
++	close(dfd);
++	return ok;
++}
++
++/* @mb of clean page cache on node 0, newer on the LRU than what came before */
++static int page_cache_filler(unsigned long mb)
++{
++	static char buf[1 << 16] = { 1 };
++	int fd = test_file(mb << 20);
++	unsigned long i;
++
++	run_on_node(0);
++	for (i = 0; i < mb << 20; i += sizeof(buf))
++		if (write(fd, buf, sizeof(buf)) != sizeof(buf))
++			break;
++	fsync(fd);
++	return fd;
++}
++
++static long read_vmstat(const char *name)
++{
++	FILE *f = fopen("/proc/vmstat", "r");
++	char key[64];
++	long v = -1;
++
++	while (f && fscanf(f, "%63s %ld", key, &v) == 2 && strcmp(key, name))
++		v = -1;
++	if (f)
++		fclose(f);
++	return v;
++}
++
++/* every page isolated to move went back or moved: nr_isolated_* never < 0, back to 0 */
++static int isolated_balanced(int kmsg)
++{
++	long anon, file;
++	char rec[1024];
++	ssize_t len;
++	int ok = 1;
++
++	write_file("/proc/sys/vm/stat_refresh", "1");
++	while ((len = read(kmsg, rec, sizeof(rec) - 1)) > 0) {
++		rec[len] = 0;
++		if (!strstr(rec, "vmstat_refresh: nr_isolated"))
++			continue;
++		ksft_print_msg("%s", strchr(rec, ';') + 1);
++		ok = 0;
++	}
++	anon = read_vmstat("nr_isolated_anon");
++	file = read_vmstat("nr_isolated_file");
++	ksft_print_msg("nr_isolated anon %ld file %ld\n", anon, file);
++	return ok && !anon && !file;
++}
++
++/* every write to storage done: a swap slot holds what was paged out */
++static void wait_writeback(void)
++{
++	int i;
++
++	for (i = 0; i < 1000; i++) {
++		write_file("/proc/sys/vm/stat_refresh", "1");
++		if (!read_vmstat("nr_writeback"))
++			return;
++		usleep(1000);
++	}
++}
++
++static int test_writeback(const struct backing *b, const char *name)
++{
++	char steps[64], *part, *save, val = 0, *p;
++	struct statfs fs;
++	int fd, ok = 1;
++
++	if (b->file != 1 || !getenv("REPL_TEST_DIR"))
++		return -1; /* needs a disk fs: the scripts mount ext4 */
++	p = map(b, sz, &fd);
++	if (fstatfs(fd, &fs) || fs.f_type == TMPFS_MAGIC) {
++		unmap(p, sz, fd);
++		return -1; /* tmpfs never writes back */
++	}
++
++	snprintf(steps, sizeof(steps), "%s", strchr(name, ':') + 1);
++	for (part = strtok_r(steps, "|", &save); ok && part;
++	     part = strtok_r(NULL, "|", &save)) {
++		ok = run_steps(p, part, &val) && !fsync(fd) &&
++		     disk_holds(fd, val);
++		if (ok)
++			print_stat("fsync");
++	}
++
++	unmap(p, sz, fd);
++	return ok;
++}
++
++/* write() into main's page while node 1's copy holds the last mmap write */
++static int test_pwrite(const struct backing *b, const char *name)
++{
++	char val = 0, c = 100, *p;
++	unsigned long i;
++	int fd, n, ok;
++
++	if (!b->file)
++		return -1;
++	p = map(b, sz, &fd);
++
++	ok = run_steps(p, strchr(name, ':') + 1, &val);
++	for (i = 0; ok && i < sz; i += PAGE) {
++		if (pwrite(fd, &c, 1, i + 1) == 1)
++			continue;
++		ksft_print_msg("pwrite page %lu: %s\n", i / PAGE,
++			       strerror(errno));
++		ok = 0;
++	}
++	print_stat("pwrite");
++	for (n = 0; ok && n < nodes; n++)
++		ok = read_all(p, 0, n, val, "w1 before pwrite") &&
++		     read_all(p, 1, n, c, "pwrite");
++
++	unmap(p, sz, fd);
++	return ok;
++}
++
++/* read() copies main's folio out while node 1's copy holds the last write */
++static int test_pread(const struct backing *b, const char *name)
++{
++	char val = 0, got = 0, *p;
++	unsigned long i;
++	int fd, ok;
++
++	if (!b->file)
++		return -1;
++	p = map(b, sz, &fd);
++
++	ok = run_steps(p, "w0 r* w1", &val);
++	for (i = 0; ok && i < sz; i += PAGE) {
++		if (pread(fd, &got, 1, i) == 1 && got == val)
++			continue;
++		ksft_print_msg("pread page %lu: got %d want %d\n", i / PAGE,
++			       got, val);
++		ok = 0;
++	}
++	print_stat(name);
++	ok = ok && run_steps(p, "r* w2 r*", &val);
++
++	unmap(p, sz, fd);
++	return ok;
++}
++
++/* main is reclaimed while node 1's replica holds the last write */
++static int test_pageout(const struct backing *b, const char *name)
++{
++	char val = 0, *p;
++	int fd, ok;
++
++	p = map(b, sz, &fd);
++	ok = run_steps(p, "w0 r* w1", &val);
++	msync(p, sz, MS_SYNC);
++	run_on_node(0);
++	madvise(p, sz, MADV_PAGEOUT);
++	if (main_resident(p)) {
++		unmap(p, sz, fd);
++		return -1; /* nothing paged out: anon needs swap */
++	}
++	print_stat(name);
++	ok = ok && run_steps(p, "r* wL r*", &val);
++	unmap(p, sz, fd);
++	return ok;
++}
++
++static int test_sharer_write(const struct backing *b, const char *name)
++{
++	char val = 0, *p;
++	int fd, ok;
++
++	if (b->file)
++		return -1; /* a file or shm main is dirtied on every write */
++	set_placement("first_touch");
++	p = map(b, sz, &fd);
++	ok = run_steps(p, "w1", &val);
++	madvise(p, sz, MADV_PAGEOUT);
++	if (main_resident(p)) {
++		unmap(p, sz, fd);
++		set_placement("bound");
++		return -1; /* nothing paged out: anon needs swap */
++	}
++	wait_writeback();
++	ok = ok && run_steps(p, strchr(name, ':') + 1, &val);
++	madvise(p, sz, MADV_PAGEOUT);
++	ok = ok && run_steps(p, "r*", &val);
++	unmap(p, sz, fd);
++	set_placement("bound");
++	return ok;
++}
++
++/* truncation zaps main and every copy through the mapping, not munmap */
++static int test_truncate(const struct backing *b, const char *name)
++{
++	char val = 0, *p;
++	int fd, ok;
++
++	if (!b->file)
++		return -1;
++	p = map(b, sz, &fd);
++	ok = run_steps(p, "w0 r* w1", &val);
++	ok = ok && !ftruncate(fd, 0) && !ftruncate(fd, sz);
++	val = 0;
++	print_stat(name);
++	ok = ok && run_steps(p, "r* w1 r*", &val);
++	unmap(p, sz, fd);
++	return ok;
++}
++
++/* KSM never merges window pages, even identical ones */
++static int test_ksm(const struct backing *b, const char *name)
++{
++	char val = 0, *p;
++	unsigned long merged;
++	int fd, ok;
++
++	if (b->file)
++		return -1;
++	p = map(b, sz, &fd);
++	ok = run_steps(p, "w0 r*", &val) && !madvise(p, sz, MADV_MERGEABLE);
++	write_file("/sys/kernel/mm/ksm/pages_to_scan", "100000");
++	write_file("/sys/kernel/mm/ksm/run", "1");
++	sleep(1);
++	write_file("/sys/kernel/mm/ksm/run", "0");
++	print_stat(name);
++	merged = read_long("/proc/self/ksm_merging_pages");
++	if (merged)
++		ksft_print_msg("ksm merged %ld window pages\n", merged);
++	ok = ok && !merged;
++	ok = ok && run_steps(p, "r* w1 r*", &val);
++	unmap(p, sz, fd);
++	write_file("/sys/kernel/mm/ksm/run", "2");
++	return ok;
++}
++
++/* reclaim checks main once: kept while replicas are read, evicted when not */
++static int test_aging(const struct backing *b, const char *name)
++{
++	char val = 0, *p;
++	int fd, filler, ok, kept;
++	unsigned long saved = sz;
++
++	sz = 16 * PAGE;
++	if (b->file != 1 || !getenv("REPL_TEST_DIR"))
++		return -1; /* needs a disk fs: the scripts mount ext4 */
++
++	sync();
++	write_file("/proc/sys/vm/drop_caches", "1");
++	p = map(b, sz, &fd);
++	ok = run_steps(p, "w0 r*", &val);
++	msync(p, sz, MS_SYNC);
++	run_on_node(0);
++	madvise(p, sz, MADV_COLD);
++	print_stat("main cold");
++	filler = page_cache_filler(256);
++
++	reclaim_node(0, "64M swappiness=0");
++	kept = main_resident(p);
++	print_stat("aging: kept");
++
++	reclaim_node(0, "1G swappiness=0");
++	print_stat(name);
++
++	ok = ok && kept && !main_resident(p) && run_steps(p, "r* w1 r*", &val);
++	close(filler);
++	unmap(p, sz, fd);
++
++	sz = saved;
++	return ok;
++}
++
++/* memcg reclaim: replicas are charged to the process's cgroup and go with it */
++static int test_memcg(const struct backing *b, const char *name)
++{
++	char val = 0, *p;
++	int fd, ok;
++
++	if (!join_cgroup("repl"))
++		return -1; /* no cgroup v2 */
++	p = map(b, sz, &fd);
++	ok = run_steps(p, "w0 r* w1", &val);
++	reclaim("/sys/fs/cgroup/repl/memory.reclaim", "1G");
++	print_stat(name);
++	ok = ok && run_steps(p, "r* w2 r*", &val);
++	unmap(p, sz, fd);
++	join_cgroup(NULL);
++	rmdir("/sys/fs/cgroup/repl");
++	return ok;
++}
++
++static unsigned long on_node(char *p, int nid)
++{
++	unsigned long i, n = sz / PAGE, count = 0;
++	void **pages = malloc(n * sizeof(*pages));
++	int *status = malloc(n * sizeof(*status));
++
++	for (i = 0; i < n; i++)
++		pages[i] = p + i * PAGE;
++	if (!syscall(SYS_move_pages, 0, n, pages, NULL, status, 0))
++		for (i = 0; i < n; i++)
++			count += status[i] == nid;
++	free(pages);
++	free(status);
++	return count;
++}
++
++static unsigned long away(char *p)
++{
++	unsigned long count = 0;
++	int nid;
++
++	for (nid = 1; nid < nodes; nid++)
++		count += on_node(p, nid);
++	return count;
++}
++
++static int expect(int cond, const char *what)
++{
++	if (!cond)
++		ksft_print_msg("expected: %s\n", what);
++	return cond;
++}
++
++/* under reclaim, main interleaves; restore undoes it */
++static int test_dynamic(const struct backing *b, const char *name)
++{
++	const char *interval =
++		"/sys/kernel/mm/numa_replication/restore_interval";
++	const char *room = "/sys/kernel/mm/numa_replication/free_percent";
++	char val = 0, *p, pid[16], saved_interval[16], saved_room[16];
++	int fd, kmsg, nid, done, i, ok;
++
++	if (!getenv("REPL_TEST_DIR") || nodes < 4)
++		return -1;
++	read_file(interval, saved_interval, sizeof(saved_interval));
++	read_file(room, saved_room, sizeof(saved_room));
++	kmsg = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
++	lseek(kmsg, 0, SEEK_END);
++	write_file(interval, "0");
++	write_file(room, "0");
++	set_placement("dynamic");
++	p = map(b, sz, &fd);
++
++	ok = run_steps(p, "w0 r*", &val);
++	write_file("/proc/sys/vm/drop_caches", "1");
++	done = event_open("repl_migrate_done");
++	for (nid = 3; nid < nodes; nid++)
++		reclaim_node(nid, "1G swappiness=0");
++	ksft_print_msg("moved %ld, on node 1 %lu, node 2 %lu, away %lu\n",
++		       event_count(done), on_node(p, 1), on_node(p, 2),
++		       away(p));
++	ok = ok && expect(event_count(done), "a replica reclaim moved main") &&
++	     expect(on_node(p, 1), "main on node 1") &&
++	     expect(on_node(p, 2), "main on node 2");
++	print_stat(name);
++
++	if (!strcmp(name, "dynamic: restore")) {
++		snprintf(pid, sizeof(pid), "%d", getpid());
++		write_file("/sys/kernel/mm/numa_replication/restore", pid);
++	} else if (!strcmp(name, "dynamic: krepld")) {
++		write_file(interval, "1");
++		for (i = 0; i < 30 && away(p); i++)
++			usleep(100000);
++	}
++	if (strcmp(name, "dynamic"))
++		ok = ok && expect(!away(p), "main back on node 0");
++	ok = ok && run_steps(p, "r* w1 r*", &val);
++
++	unmap(p, sz, fd);
++	ok = isolated_balanced(kmsg) && ok;
++	close(kmsg);
++	set_placement("bound");
++	write_file(interval, saved_interval);
++	write_file(room, saved_room);
++	return ok;
++}
++
++int main(int argc, char **argv)
++{
++	unsigned int b, i;
++
++	repl_test_init(argc, argv);
++	ksft_set_plan(ARRAY_SIZE(backings) *
++		      (9 + ARRAY_SIZE(writebacks) + ARRAY_SIZE(pwrites) +
++		       ARRAY_SIZE(sharer_writes)));
++	for (b = 0; b < ARRAY_SIZE(backings); b++) {
++		for (i = 0; i < ARRAY_SIZE(writebacks); i++)
++			run(test_writeback, &backings[b], writebacks[i]);
++		for (i = 0; i < ARRAY_SIZE(pwrites); i++)
++			run(test_pwrite, &backings[b], pwrites[i]);
++		run(test_pread, &backings[b], "pread");
++		run(test_truncate, &backings[b], "truncate");
++		run(test_pageout, &backings[b], "pageout");
++		for (i = 0; i < ARRAY_SIZE(sharer_writes); i++)
++			run(test_sharer_write, &backings[b], sharer_writes[i]);
++		run(test_ksm, &backings[b], "ksm");
++		run(test_aging, &backings[b], "aging");
++		run(test_memcg, &backings[b], "memcg reclaim");
++		run(test_dynamic, &backings[b], "dynamic");
++		run(test_dynamic, &backings[b], "dynamic: restore");
++		run(test_dynamic, &backings[b], "dynamic: krepld");
++	}
++	ksft_finished();
++}
+diff --git a/tools/testing/selftests/mm/numa_replication_util.h b/tools/testing/selftests/mm/numa_replication_util.h
+new file mode 100644
+index 000000000000..c5c064850a18
+--- /dev/null
++++ b/tools/testing/selftests/mm/numa_replication_util.h
+@@ -0,0 +1,382 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* NUMA replication selftests: opt-in, nodes, and the data test helpers */
++#ifndef __NUMA_REPLICATION_UTIL_H
++#define __NUMA_REPLICATION_UTIL_H
++
++#include <errno.h>
++#include <fcntl.h>
++#include <sched.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <sys/stat.h>
++#include <linux/perf_event.h>
++
++#include "kselftest.h"
++
++#define REPL_SYSFS "/sys/kernel/mm/numa_replication/"
++
++#ifndef MPOL_MF_MOVE
++#define MPOL_MF_MOVE (1 << 1)
++#endif
++
++#ifndef MAP_REPL
++#define MAP_REPL 0x200000
++#endif
++
++#define PAGE 4096UL
++#define MAX_NODES 16
++
++static unsigned long sz __maybe_unused = 64UL << 20;
++static const char *filter __maybe_unused;
++static int nodes __maybe_unused;
++static int stat_quiet; /* repeat prints once, not every pass */
++
++struct backing {
++	const char *name;
++	int file;
++};
++
++static const struct backing backings[] = {
++	{ "anon", 0 },
++	{ "file", 1 },
++	{ "shm", 2 },
++};
++
++static inline int repl_write(const char *v)
++{
++	int fd = open("/proc/self/numa_repl", O_WRONLY);
++	int ret;
++
++	if (fd < 0)
++		return -errno;
++	ret = write(fd, v, strlen(v)) < 0 ? -errno : 0;
++	close(fd);
++	return ret;
++}
++
++static inline int node_cpu(int node)
++{
++	char path[64];
++	int cpu = -1;
++	FILE *f;
++
++	snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist",
++		 node);
++	f = fopen(path, "r");
++	if (!f)
++		return -1;
++	if (fscanf(f, "%d", &cpu) != 1)
++		cpu = -1;
++	fclose(f);
++	return cpu;
++}
++
++static inline int repl_nodes(void)
++{
++	int n = 0;
++
++	while (n < MAX_NODES && node_cpu(n) >= 0)
++		n++;
++	return n;
++}
++
++static inline void run_on_node(int node)
++{
++	cpu_set_t set;
++
++	CPU_ZERO(&set);
++	CPU_SET(node_cpu(node), &set);
++	if (sched_setaffinity(0, sizeof(set), &set))
++		ksft_exit_fail_msg("sched_setaffinity node %d: %s\n", node,
++				   strerror(errno));
++}
++
++/* opt in, then exec ourselves from node 0: only a new mm is replicated */
++static inline void repl_reexec(char **argv)
++{
++	if (getenv("NUMA_REPL_EXECED"))
++		return;
++	if (repl_write("1"))
++		ksft_exit_skip("NUMA replication not available\n");
++	setenv("NUMA_REPL_EXECED", "1", 1);
++	run_on_node(0);
++	execv("/proc/self/exe", argv);
++	ksft_exit_fail_msg("execv: %s\n", strerror(errno));
++}
++
++static inline int test_file(size_t len)
++{
++	const char *dir = getenv("REPL_TEST_DIR") ?: "/tmp";
++	int fd = open(dir, O_TMPFILE | O_RDWR, 0600);
++
++	if (fd < 0 || ftruncate(fd, len))
++		ksft_exit_fail_msg("O_TMPFILE in %s: %s\n", dir,
++				   strerror(errno));
++	return fd;
++}
++
++static inline void write_file(const char *path, const char *val)
++{
++	int fd = open(path, O_WRONLY);
++
++	if (fd < 0 || write(fd, val, strlen(val)) < 0)
++		ksft_exit_fail_msg("%s: %s\n", path, strerror(errno));
++	close(fd);
++}
++
++static inline void read_file(const char *path, char *val, size_t len)
++{
++	int fd = open(path, O_RDONLY);
++	ssize_t n = fd < 0 ? -1 : read(fd, val, len - 1);
++
++	if (n < 0)
++		ksft_exit_fail_msg("%s: %s\n", path, strerror(errno));
++	val[n] = '\0';
++	close(fd);
++}
++
++static inline long read_long(const char *path)
++{
++	long v = -1;
++	FILE *f = fopen(path, "r");
++
++	if (f) {
++		if (fscanf(f, "%ld", &v) != 1)
++			v = -1;
++		fclose(f);
++	}
++	return v;
++}
++
++/* count a numa_replication event in this process and its future threads */
++static inline int event_open(const char *name)
++{
++	struct perf_event_attr attr = {
++		.type = PERF_TYPE_TRACEPOINT,
++		.size = sizeof(attr),
++		.inherit = 1,
++	};
++	char path[128];
++
++	snprintf(path, sizeof(path),
++		 "/sys/kernel/tracing/events/numa_replication/%s/id", name);
++	attr.config = read_long(path);
++	return syscall(SYS_perf_event_open, &attr, 0, -1, -1, 0);
++}
++
++static inline long event_count(int fd)
++{
++	long long v = -1;
++
++	if (fd >= 0 && read(fd, &v, sizeof(v)) != sizeof(v))
++		v = -1;
++	if (fd >= 0)
++		close(fd);
++	return v;
++}
++
++static inline void set_placement(const char *mode)
++{
++	write_file("/sys/kernel/mm/numa_replication/main_placement", mode);
++}
++
++static inline char *map(const struct backing *b, unsigned long len, int *fd)
++{
++	int flags = b->file ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS;
++	char *p;
++
++	*fd = b->file == 2 ? memfd_create("repl", 0) :
++	      b->file	   ? test_file(len) :
++			     -1;
++	if (b->file == 2 && ftruncate(*fd, len))
++		ksft_exit_fail_msg("memfd: %s\n", strerror(errno));
++	p = mmap(NULL, len, PROT_READ | PROT_WRITE, flags | MAP_REPL, *fd, 0);
++	if (p == MAP_FAILED)
++		ksft_exit_fail_msg("mmap %s: %s\n", b->name, strerror(errno));
++	return p;
++}
++
++static inline void unmap(char *p, unsigned long len, int fd)
++{
++	munmap(p, len);
++	if (fd >= 0)
++		close(fd);
++}
++
++static inline int read_all(char *p, unsigned long off, int n, char want,
++			   const char *what)
++{
++	unsigned long i;
++
++	run_on_node(n);
++	for (i = 0; i < sz; i += PAGE) {
++		if (p[i + off] == want)
++			continue;
++		ksft_print_msg(
++			"%s: node %d page %lu byte %lu: got %d want %d\n", what,
++			n, i / PAGE, off, p[i + off], want);
++		return 0;
++	}
++	return 1;
++}
++
++static inline void write_all(char *p, int n, char val)
++{
++	unsigned long i;
++
++	run_on_node(n);
++	for (i = 0; i < sz; i += PAGE)
++		p[i] = val;
++}
++
++static inline void print_stat(const char *when)
++{
++	char line[256];
++	FILE *f;
++
++	if (stat_quiet || strcmp(getenv("REPL_STAT") ?: "", "1"))
++		return;
++	f = fopen("/proc/self/numa_repl_stat", "r");
++	if (!f)
++		return;
++	if (fgets(line, sizeof(line), f))
++		ksft_print_msg("[%s] %s", when, line);
++	while (fgets(line, sizeof(line), f))
++		ksft_print_msg("%s", line);
++	fclose(f);
++}
++
++/* move main's pages in [p, p + len) to @node; returns how many got there */
++static inline unsigned long migrate_main(char *p, unsigned long len, int node)
++{
++	unsigned long i, n = len / PAGE, moved = 0;
++	void **pages = malloc(n * sizeof(*pages));
++	int *to = malloc(n * sizeof(*to));
++	int *status = malloc(n * sizeof(*status));
++
++	for (i = 0; i < n; i++) {
++		pages[i] = p + i * PAGE;
++		to[i] = node;
++	}
++	syscall(SYS_move_pages, 0, n, pages, to, status, MPOL_MF_MOVE);
++	if (!syscall(SYS_move_pages, 0, n, pages, NULL, status, 0))
++		for (i = 0; i < n; i++)
++			moved += status[i] == node;
++	free(pages);
++	free(to);
++	free(status);
++	return moved;
++}
++
++/* proactive reclaim through @path: @what is "<size> [swappiness=<n>]" */
++static inline void reclaim(const char *path, const char *what)
++{
++	int fd;
++
++	/* node reclaim skips nodes with little page cache unless told not to */
++	write_file("/proc/sys/vm/min_unmapped_ratio", "0");
++	write_file("/proc/sys/vm/min_slab_ratio", "0");
++	fd = open(path, O_WRONLY);
++	if (fd < 0)
++		return;
++	if (write(fd, what, strlen(what)) < 0 && errno != EAGAIN)
++		ksft_print_msg("%s: %s\n", path, strerror(errno));
++	close(fd);
++}
++
++static inline void reclaim_node(int node, const char *what)
++{
++	char path[64];
++
++	snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/reclaim",
++		 node);
++	reclaim(path, what);
++}
++
++/* move the whole process into cgroup @name, or back to the root if NULL */
++static inline int join_cgroup(const char *name)
++{
++	char path[128], pid[16];
++
++	if (name) {
++		write_file("/sys/fs/cgroup/cgroup.subtree_control", "+memory");
++		snprintf(path, sizeof(path), "/sys/fs/cgroup/%s", name);
++		mkdir(path, 0755);
++	} else {
++		snprintf(path, sizeof(path), "/sys/fs/cgroup");
++	}
++	strcat(path, "/cgroup.procs");
++	snprintf(pid, sizeof(pid), "%d", getpid());
++	return access(path, W_OK) == 0 && (write_file(path, pid), 1);
++}
++
++/*
++ * "w1": node 1 writes, "rL": the last node reads, "r*": every node reads,
++ * "m1": main's pages move to node 1
++ * "x1": node 1's memory is reclaimed
++ */
++static inline int run_steps(char *p, const char *steps, char *val)
++{
++	char buf[64], *tok;
++	int n, from, to;
++
++	snprintf(buf, sizeof(buf), "%s", steps);
++	for (tok = strtok(buf, " "); tok; tok = strtok(NULL, " ")) {
++		from = tok[1] == 'L' ? nodes - 1 : tok[1] - '0';
++		if (tok[1] == '*')
++			from = 0;
++		to = tok[1] == '*' ? nodes : from + 1;
++		for (n = from; n < to; n++) {
++			if (tok[0] == 'w')
++				write_all(p, n, ++*val);
++			else if (tok[0] == 'r' && !read_all(p, 0, n, *val, tok))
++				return 0;
++			else if (tok[0] == 'm' &&
++				 migrate_main(p, sz, n) != sz / PAGE) {
++				ksft_print_msg("main did not move to node %d\n",
++					       n);
++				return 0;
++			} else if (tok[0] == 'x')
++				reclaim_node(n, "1G");
++			else if (tok[0] == 's')
++				sleep(n);
++		}
++		print_stat(tok);
++	}
++	return 1;
++}
++
++/* one TAP result "<backing>: <name>"; @fn returns 1 pass, 0 fail, -1 skip */
++static inline void run(int (*fn)(const struct backing *, const char *),
++		       const struct backing *b, const char *name)
++{
++	char full[96];
++	int ret = -1;
++
++	snprintf(full, sizeof(full), "%s: %s", b->name, name);
++	if (!filter || !strcmp(full, filter))
++		ret = fn(b, name);
++	if (ret < 0)
++		ksft_test_result_skip("%s\n", full);
++	else
++		ksft_test_result(ret, "%s\n", full);
++}
++
++static inline void repl_test_init(int argc, char **argv)
++{
++	repl_reexec(argv);
++	nodes = repl_nodes();
++	if (getenv("REPL_SZ"))
++		sz = strtoul(getenv("REPL_SZ"), NULL, 0) / PAGE * PAGE ?: PAGE;
++	filter = argc > 1 ? argv[1] : NULL;
++	ksft_print_header();
++	if (nodes < 2)
++		ksft_exit_skip("needs at least 2 NUMA nodes\n");
++}
++
++#endif
+diff --git a/tools/testing/selftests/mm/run_vmtests.sh b/tools/testing/selftests/mm/run_vmtests.sh
+index d09f9f6a384e..79149cdc7455 100755
+--- a/tools/testing/selftests/mm/run_vmtests.sh
++++ b/tools/testing/selftests/mm/run_vmtests.sh
+@@ -93,6 +93,8 @@ separated by spaces:
+ 	test rmap behaves as expected
+ - memory-failure
+ 	test memory-failure behaves as expected
++- numa_replication
++	test NUMA replication patch
+ 
+ example: ./run_vmtests.sh -t "hmm mmap ksm"
+ EOF
+@@ -462,6 +464,12 @@ CATEGORY="rmap" run_test ./rmap
+ 
+ CATEGORY="memory-failure" run_test ./memory-failure
+ 
++CATEGORY="numa_replication" run_test ./numa_replication
++
++CATEGORY="numa_replication" run_test ./numa_replication_fault
++
++CATEGORY="numa_replication" run_test ./numa_replication_mm
++
+ echo "SUMMARY: PASS=${count_pass} SKIP=${count_skip} FAIL=${count_fail}" | tap_prefix
+ echo "1..${count_total}" | tap_output
+ 
+diff --git a/tools/testing/vma/include/stubs.h b/tools/testing/vma/include/stubs.h
+index d6136e19a8af..13024e3d5281 100644
+--- a/tools/testing/vma/include/stubs.h
++++ b/tools/testing/vma/include/stubs.h
+@@ -433,3 +433,11 @@ static inline bool vma_supports_mlock(const struct vm_area_struct *vma)
+ {
+ 	return false;
+ }
++
++struct mm_struct;
++
++static inline bool repl_has_pgds(struct mm_struct *mm) { return false; }
++
++static inline void repl_window_refill(struct mm_struct *mm, unsigned long start,
++				      unsigned long end) {}
++
