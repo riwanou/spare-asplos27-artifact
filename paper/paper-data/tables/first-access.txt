@@ -1,0 +1,16 @@
+gold, seconds
+            loading       later runs      
+tag           Linux SPARe      Linux SPARe
+runner_name                               
+annoy          18.3  18.6        3.7   1.8
+faiss           8.6   9.8       10.0   4.1
+usearch         6.4   6.5        0.6   0.4
+
+silver, seconds
+            loading       later runs      
+tag           Linux SPARe      Linux SPARe
+runner_name                               
+annoy          19.1  19.9        5.5   3.6
+faiss           7.8   8.5       10.9   6.0
+usearch         5.7   5.7        0.9   0.7
+

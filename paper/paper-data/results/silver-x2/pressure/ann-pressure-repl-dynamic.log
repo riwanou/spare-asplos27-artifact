@@ -1,0 +1,52 @@
+== pg_stats @ normal end
+-- pid 208990
+write budget: 0/0
+main folios: 0:468161 1:34 2:43 3:10 4:8 5:1130
+node        write    read   stale   dirty   young   local  remote  copies |    main   pages
+n0 (main)       0  504769       0       0  504769  504769       0       - |  504769  504769
+n1              0  504758       0       0  504758  504758       0  504758 |       0  504758
+== pg_stats @ 3.5G end
+-- pid 208990
+write budget: 0/0
+main folios: 0:468135 1:33 2:35 3:10 4:6 5:1118
+node        write    read   stale   dirty   young   local  remote  copies |    main   pages
+n0 (main)       0  504293       0       0  503663  409714   94579       - |  409714  409714
+n1              0  504269       0       0  504222  424311   79958  329755 |   94579  424334
+== pg_stats @ 2.5G end
+-- pid 208990
+write budget: 0/0
+main folios: 0:468159 1:27 2:32 3:10 4:6 5:1118
+node        write    read   stale   dirty   young   local  remote  copies |    main   pages
+n0 (main)       0  504293       0       0  504264  296904  207389       - |  296904  296904
+n1              0  504271       0       0  504270  296428  207843   89061 |  207389  296450
+== pg_stats @ 3G end
+-- pid 208990
+write budget: 0/0
+main folios: 0:468159 1:27 2:32 3:10 4:6 5:1118
+node        write    read   stale   dirty   young   local  remote  copies |    main   pages
+n0 (main)       0  504293       0       0  504271  324314  179979       - |  324314  324314
+n1              0  504243       0       0  504242  323666  180577  143709 |  179979  323688
+== pg_stats @ 3.5G back end
+-- pid 208990
+write budget: 0/0
+main folios: 0:468159 1:27 2:32 3:10 4:6 5:1118
+node        write    read   stale   dirty   young   local  remote  copies |    main   pages
+n0 (main)       0  504293       0       0  504271  373584  130709       - |  373584  373584
+n1              0  504271       0       0  504271  372813  131458  242126 |  130709  372835
+== pg_stats @ release end
+-- pid 208990
+write budget: 0/0
+main folios: 0:468159 1:27 2:32 3:10 4:6 5:1118
+node        write    read   stale   dirty   young   local  remote  copies |    main   pages
+n0 (main)       0  504293       0       0  504271  504293       0       - |  504293  504293
+n1              0  504251       0       0  504251  504251       0  504251 |       0  504251
+== cgroup summary
+low 0
+high 7944
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+sock_throttled 0
+peak 4427497472
+== repl stats

@@ -10,7 +10,7 @@ the kernels, the benchmarks and the results of the paper.
 | `microbench/` | page-table update, memory and first-access cost |
 | `profiler.py` | reports how each mapped file is accessed |
 | `output/` | `results/` and `plots/` of the benchmarks, created by the first run |
-| `paper/` | results and plots of the paper |
+| `paper/` | results and figures of the paper; `paper-data/` is what the paper includes, exported by `OUT=paper just paper` |
 
 The experiments use two machines running Debian 13, with root access. Absolute
 values vary between runs; the trends should match the paper.
