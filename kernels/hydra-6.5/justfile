@@ -1,0 +1,46 @@
+KDIR := invocation_directory()
+KERNEL_VERSION := "6.4.0"
+
+build: build-image build-kernel build-perf build-numactl
+
+build-image:
+    docker build -t hydra-builder .
+
+build-kernel: config
+    echo nproc=$(nproc)
+    docker run --rm -v $(pwd):/kernel hydra-builder make -j$(nproc)
+
+build-perf:
+    echo nproc=$(nproc)
+    docker run --rm -v $(pwd):/kernel hydra-builder make -j$(nproc) -C tools/perf \
+        WERROR=0 NO_LIBPERL=1 NO_LIBPYTHON=1
+
+build-numactl:
+    cd hydra-numactl && ./autogen.sh && ./configure && make
+
+install:
+    make modules_install -j$(nproc)
+    INSTALL_PATH={{KDIR}} make install
+    cp {{KDIR}}/.config /boot/config-{{KERNEL_VERSION}}
+    TMPDIR=/tmp update-initramfs -c -k {{KERNEL_VERSION}} -b {{KDIR}}
+
+kexec:
+    kexec -l {{KDIR}}/vmlinuz-{{KERNEL_VERSION}} \
+        --initrd={{KDIR}}/initrd.img-{{KERNEL_VERSION}} \
+        --command-line="$(cat /proc/cmdline) no5lvl"
+    systemctl kexec
+
+config:
+    make olddefconfig
+    ./scripts/config --disable CONFIG_PAGE_TABLE_ISOLATION
+    ./scripts/config --disable SWAP
+    ./scripts/config --disable X86_5LEVEL
+    ./scripts/config --disable NETFILTER
+    # the builder image has neither pahole nor zstd
+    ./scripts/config --disable DEBUG_INFO_BTF
+    ./scripts/config --disable KERNEL_ZSTD --enable KERNEL_GZIP
+    # 6.4 xz-compresses modules with CRC64, which its own decoder rejects
+    ./scripts/config --disable MODULE_COMPRESS_XZ --enable MODULE_COMPRESS_NONE
+
+clean:
+    make clean
