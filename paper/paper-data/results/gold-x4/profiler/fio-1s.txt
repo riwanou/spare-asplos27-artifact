@@ -1,0 +1,14 @@
+touched / written: share of resident pages accessed / written per pass
+accesses / writes: pages accessed / written in a pass, summed over passes
+
+43 passes, one every 1539 ms
+file                       size touched written accesses writes
+libmvec.so.1               0.2M      0%      0%        2      0
+libz.so.1.3.1              0.1M      0%      0%        2      0
+libnuma.so.1.0.0           0.1M      0%      0%        2      0
+ld-linux-x86-64.so.2       0.2M      1%      0%       17      0
+zero (deleted)           129.6M      5%      5%      923    923
+fio                        1.8M     18%      0%       2k      0
+libc.so.6                  1.9M     10%      0%       2k      0
+SYSV00000000 (deleted)    23.4M     11%      9%      28k    24k
+fio_readwrite           1024.0M     98%      0%      11M      0

@@ -224,11 +224,13 @@ paper dest=(out / "paper-data"):
         put results/$n/llama $R/llama/*
         put results/$n/locality $R/locality/*.csv
         put results/$n/pgtable_sync $R/microbench/pgtable_sync/*
+        put results/$n/microbench $R/microbench/compare
         put results/$n/pressure $R/pressure/*
+        put results/$n/profiler $R/profiler/*
         put results/$n/rocksdb $R/rocksdb/results.csv
         # per run: db_bench's own summary and result csv, not the raw logs
         for r in $R/rocksdb/outputs/*/; do
-            [[ $r == *_load/ ]] && continue
+            [[ $r == *_load/ || ! -d $r ]] && continue
             put results/$n/rocksdb/outputs/$(basename $r) $r/report.tsv $r/*.r.csv
         done
     done

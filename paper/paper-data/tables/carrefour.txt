@@ -10,10 +10,6 @@ memory, read by 1 nodes            5.0x     2.0x
 memory, read by 2 nodes            5.0x     3.0x
 memory, read by 3 nodes            5.0x     4.0x
 memory, read by 4 nodes            5.0x     4.0x
-first access, from 1 nodes            -     1.0x
-first access, from 2 nodes            -     2.1x
-first access, from 3 nodes            -     2.8x
-first access, from 4 nodes            -     2.8x
 
 silver, 2 nodes
                                  SPARe
@@ -23,6 +19,4 @@ unmap a page, no replication   2.69 us
   replicated, read by 2 nodes    1.98x
 memory, read by 1 nodes           2.0x
 memory, read by 2 nodes           2.0x
-first access, from 1 nodes        1.0x
-first access, from 2 nodes        1.0x
 

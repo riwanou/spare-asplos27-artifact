@@ -28,13 +28,6 @@ def values(directory: str, nodes: int) -> dict[str, str]:
     for n in range(1, nodes + 1):
         used = load(f"{directory}/mem_*_repl_1_{n}.csv", "mem_used")["mem_repl"]
         rows[f"memory, read by {n} nodes"] = f"{used / config.MICROBENCH_KB:.1f}x"
-    if glob.glob(f"{directory}/alloc_*"):  # SPARe only
-        ms = [
-            load(f"{directory}/alloc_*_{n}.csv", "elapsed_ms")["alloc"]
-            for n in range(1, nodes + 1)
-        ]
-        for n, value in enumerate(ms, 1):
-            rows[f"first access, from {n} nodes"] = f"{value / ms[0]:.1f}x"
     return rows
 
 
