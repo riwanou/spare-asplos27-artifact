@@ -1,0 +1,52 @@
+KDIR := invocation_directory()
+KERNEL_VERSION := "4.17.0mitosis"
+
+build: build-image build-kernel build-perf build-numactl
+
+build-image:
+    docker build -t mitosis-builder .
+
+build-kernel: config
+    echo nproc=$(nproc)
+    docker run --rm -v $(pwd):/kernel mitosis-builder make -j$(nproc)
+
+build-perf:
+    echo nproc=$(nproc)
+    docker run --rm -v $(pwd):/kernel mitosis-builder make -j$(nproc) -C tools/perf
+
+build-numactl:
+    cd mitosis-numactl && ./autogen.sh && ./configure && make
+
+bench:
+    gcc -Wall -O2 -o mitosis_bench mitosis_bench.c
+    ./bench_perf.sh
+
+install:
+    make modules_install -j$(nproc)
+    INSTALL_PATH={{KDIR}} make install
+    cp {{KDIR}}/.config /boot/config-{{KERNEL_VERSION}}
+    # newer initramfs-tools no longer picks up this kernel's sd_mod
+    grep -qx sd_mod /etc/initramfs-tools/modules || echo sd_mod >> /etc/initramfs-tools/modules
+    TMPDIR=/tmp update-initramfs -c -k {{KERNEL_VERSION}} -b {{KDIR}}
+
+kexec:
+    kexec -l {{KDIR}}/vmlinuz-{{KERNEL_VERSION}} \
+        --initrd={{KDIR}}/initrd.img-{{KERNEL_VERSION}} \
+        --command-line="$(cat /proc/cmdline) no5lvl"
+    systemctl kexec
+
+config:
+    make olddefconfig
+    ./scripts/config --enable CONFIG_TRANSPARENT_HUGEPAGE
+    ./scripts/config --enable CONFIG_HYPERVISOR_GUEST
+    ./scripts/config --enable PARAVIRT
+    ./scripts/config --enable CONFIG_NUMA_BALANCING
+    ./scripts/config --enable PGTABLE_REPLICATION
+    ./scripts/config --disable CONFIG_PAGE_TABLE_ISOLATION
+    ./scripts/config --disable SWAP
+    ./scripts/config --disable X86_5LEVEL
+    ./scripts/config --disable CONFIG_MODULE_SIG
+
+clean:
+    make clean
+
