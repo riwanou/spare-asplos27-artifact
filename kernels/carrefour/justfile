@@ -1,0 +1,11 @@
+# Linux 3.6 is too old for the machines: built in a container like the others,
+# then booted in a VM, straight from the kernel image, without any disk
+
+root := justfile_directory() / "../.."
+
+build:
+    docker build -t carrefour-builder .
+    docker run --rm -v {{root}}:/work carrefour-builder kernels/carrefour/build.sh
+
+clean:
+    rm -rf build

@@ -1,0 +1,18 @@
+#!/bin/busybox sh
+# In the VM: what the kernel starts first. Runs the command given to vm.sh.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 repo /work
+
+cd /work
+export PATH=/bin:/work/kernels/carrefour/build:/work/microbench
+if [ -s kernels/carrefour/build/cmd ] && [ "$(cat kernels/carrefour/build/cmd)" ]; then
+    sh kernels/carrefour/build/cmd
+else
+    echo "Carrefour $(uname -r), repository in /work, benches in the PATH, exit to stop"
+    echo "Its counters: cat /proc/carrefour_replication_stats"
+    setsid cttyhack sh
+fi
+poweroff -f
