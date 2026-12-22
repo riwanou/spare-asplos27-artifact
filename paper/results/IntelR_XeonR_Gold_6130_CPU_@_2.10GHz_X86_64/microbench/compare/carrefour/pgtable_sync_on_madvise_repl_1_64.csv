@@ -1,0 +1,11 @@
+round,elapsed_ms,tag
+0,0.003246,pgtable_sync_repl_2n
+1,0.003246,pgtable_sync_repl_2n
+2,0.003276,pgtable_sync_repl_2n
+3,0.003162,pgtable_sync_repl_2n
+4,0.003160,pgtable_sync_repl_2n
+0,0.002648,pgtable_sync_norepl_2n
+1,0.002641,pgtable_sync_norepl_2n
+2,0.002654,pgtable_sync_norepl_2n
+3,0.002653,pgtable_sync_norepl_2n
+4,0.002647,pgtable_sync_norepl_2n

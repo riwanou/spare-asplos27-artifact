@@ -1,0 +1,64 @@
+== pg_stats @ normal end
+-- pid 1418822
+write budget: 0/0
+main folios: 0:468263 1:34 2:25 3:10 4:8 5:1131
+node        write    read   stale   dirty   young   local  remote  copies |    main   pages
+n0              0  504323       0       0  504323  504323       0  351288 |  153461  504749
+n1              0  504323       0       0  504323  504323       0  387020 |  117319  504339
+n2 (main)       0  504831       0       0  504831  116947  387884       - |  116947  116947
+n3              0  504323       0       0  504323  504323       0  387219 |  117104  504323
+== pg_stats @ 6G end
+-- pid 1418822
+write budget: 0/0
+main folios: 0:468238 1:34 2:19 3:10 4:6 5:1119
+node        write    read   stale   dirty   young   local  remote  copies |    main   pages
+n0              0  504315       0       0  504288  477237   27078  324201 |  153062  477263
+n1              0  504321       0       0  504318  453838   50483  336534 |  117311  453845
+n2 (main)       0  504366       0       0  504321  116889  387477       - |  116889  116889
+n3              0  504320       0       0  504308  462934   41386  345830 |  117104  462934
+== pg_stats @ 3G end
+-- pid 1418822
+write budget: 0/0
+main folios: 0:468234 1:34 2:19 3:10 4:6 5:1119
+node        write    read   stale   dirty   young   local  remote  copies |    main   pages
+n0              0  504318       0       0  504302  294116  210202  140950 |  153188  294138
+n1              0  504323       0       0  504323  140664  363659   23754 |  116917  140671
+n2 (main)       0  504362       0       0  504309  117014  387348       - |  117014  117014
+n3              0  504291       0       0  504277  200220  304071   82978 |  117243  200221
+== pg_stats @ 4.5G end
+-- pid 1418822
+write budget: 0/0
+main folios: 0:468234 1:34 2:19 3:10 4:6 5:1119
+node        write    read   stale   dirty   young   local  remote  copies |    main   pages
+n0              0  504322       0       0  504322  359644  144678  206478 |  153188  359666
+n1              0  504323       0       0  504323  245537  258786  128627 |  116917  245544
+n2 (main)       0  504362       0       0  504323  117014  387348       - |  117014  117014
+n3              0  504314       0       0  504309  284289  220025  167047 |  117243  284290
+== pg_stats @ 6G back end
+-- pid 1418822
+write budget: 0/0
+main folios: 0:468234 1:34 2:19 3:10 4:6 5:1119
+node        write    read   stale   dirty   young   local  remote  copies |    main   pages
+n0              0  504314       0       0  504314  455777   48537  302611 |  153188  455799
+n1              0  504293       0       0  504293  401753  102540  284843 |  116917  401760
+n2 (main)       0  504362       0       0  504323  117014  387348       - |  117014  117014
+n3              0  504295       0       0  504293  410874   93421  293632 |  117243  410875
+== pg_stats @ release end
+-- pid 1418822
+write budget: 0/0
+main folios: 0:468234 1:34 2:19 3:10 4:6 5:1119
+node        write    read   stale   dirty   young   local  remote  copies |    main   pages
+n0              0  504323       0       0  504323  504323       0  351157 |  153188  504345
+n1              0  504312       0       0  504312  504312       0  387402 |  116917  504319
+n2 (main)       0  504362       0       0  504323  117014  387348       - |  117014  117014
+n3              0  504323       0       0  504323  504323       0  387080 |  117243  504323
+== cgroup summary
+low 0
+high 10226
+max 0
+oom 0
+oom_kill 0
+oom_group_kill 0
+sock_throttled 0
+peak 7037845504
+== repl stats
