@@ -15,7 +15,7 @@ DATASETS = {
     "glove-100-angular": "glove-100",
     "gist-960-euclidean": "gist-960",
 }
-RUNNERS = ["faiss", "annoy", "usearch"]
+RUNNERS = {"faiss": "Faiss", "annoy": "Annoy", "usearch": "USearch"}  # label
 SHADED_RUNNER = "annoy"  # on a grey band, to read as its own block
 
 BASELINE = "default"  # first touch, no numa balancing
@@ -64,7 +64,7 @@ def format_ax(ax, runner: str, y_nbins: int):
     ax.spines["bottom"].set_position(("outward", 3))
     ax.set_xticks(X)
     ax.set_xticklabels(DATASETS.values(), fontsize=5.5, rotation=25)
-    ax.set_title(runner.capitalize(), fontsize=6.5, pad=18)
+    ax.set_title(RUNNERS[runner], fontsize=6.5, pad=18)
     ax.yaxis.set_major_locator(MaxNLocator(nbins=y_nbins))
 
 
@@ -180,7 +180,7 @@ def plot(df: pd.DataFrame, arch: str, absolute: bool):
         ax.tick_params(left=False, labelleft=False)
         ax.spines["left"].set_visible(False)
     axes[0].set_ylabel(plotting.OVER_VANILLA, fontsize=5.5)
-    top = shade_panel(fig, axes[RUNNERS.index(SHADED_RUNNER)])
+    top = shade_panel(fig, axes[list(RUNNERS).index(SHADED_RUNNER)])
     extend_left_spine(axes[0], top)
     plotting.save(fig, f"{path}.pdf")
     make_legend(axes[0])
