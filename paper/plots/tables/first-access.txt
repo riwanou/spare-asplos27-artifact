@@ -16,9 +16,9 @@ usearch         5.7   5.7        0.9   0.7
 
 gold, first access from several nodes against one
 1 nodes  1.0x
-2 nodes  2.1x
-3 nodes  2.8x
-4 nodes  2.8x
+2 nodes  1.9x
+3 nodes  2.4x
+4 nodes  2.4x
 silver, first access from several nodes against one
 1 nodes  1.0x
 2 nodes  1.0x
