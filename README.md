@@ -141,6 +141,9 @@ just plot                               # 1 min, every available result
 OUT=paper just plot                     # the results of the paper
 ```
 
+In `paper/`, fio's Interleave (read ratios) ran on `spare` with replication disabled
+by mistake, now fixed. No difference is expected.
+
 ## Kernels
 
 | name | `uname -r` | sources |
