@@ -90,23 +90,19 @@ def run_arm(json_path, tag, runs=NB_RUNS, **job):
 INTERLEAVED = "numactl --interleave=all"
 
 
-def run_stock(name, interleaved=False, **jobs):
+def run_stock(name, **jobs):
     """The arms of the stock kernel."""
     json_path = init_json(f"{name}-default")
     sh("echo 1 > /proc/sys/kernel/numa_balancing")
     run_arm(json_path, "numabalancing", **jobs)
     sh("echo 0 > /proc/sys/kernel/numa_balancing")
-    if interleaved:
-        run_arm(json_path, "interleaved", prepend=INTERLEAVED, **jobs)
+    run_arm(json_path, "interleaved", prepend=INTERLEAVED, **jobs)
 
 
-def run_repl(name, interleaved=False, **jobs):
+def run_repl(name, **jobs):
     """The arms of the SPARe kernel, main bound."""
     json_path = init_json(f"{name}-repl")
     sh("echo 0 > /proc/sys/kernel/numa_balancing")
-    if interleaved:
-        run_arm(json_path, "interleaved", prepend=INTERLEAVED, **jobs)
-
     repl_setup(0, [FIO_FILE])
     run_arm(json_path, "repl", repl_enabled=True, **jobs)
 
@@ -161,7 +157,7 @@ def run_bench_fio():
 
 def run_bench_fio_repl():
     for name, jobs in uniform_jobs():
-        run_repl(name, interleaved=True, **jobs)
+        run_repl(name, **jobs)
 
 
 def run_bench_fio_written():
@@ -171,7 +167,7 @@ def run_bench_fio_written():
 
 def run_bench_fio_written_default():
     for name, jobs in written_jobs():
-        run_stock(name, interleaved=True, **jobs)
+        run_stock(name, **jobs)
 
 
 def run_pgtable(json_path, tag, **job):

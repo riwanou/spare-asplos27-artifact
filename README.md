@@ -94,7 +94,7 @@ just plot-fio-pgtable
 
 `spare` is Linux 7.3 with the NUMA replication patch, `linux` is the baseline,
 Linux 7.3 without it. Most results require a benchmark on each kernel. All of
-them: `just bench-spare` on `spare` (7 h 30), `just bench-linux` on `linux` (11 h).
+them: `just bench-spare` on `spare` (7 h), `just bench-linux` on `linux` (11 h 30).
 
 ```bash
 just -f kernels/justfile install spare
@@ -115,7 +115,7 @@ just plot                               # or the commands of column "output"
 | first access | same | | same | | `just stats-first-access` |
 | RocksDB | `just bench-rocksdb-repl` | 2 h | `just bench-rocksdb` | 7 h 50 | `just plot-rocksdb` |
 | llama.cpp | `just bench-llama-repl` | 12 min | `just bench-llama` | 1 h | `just plot-llama` |
-| fio | `just bench-fio-repl` | 2 h 20 | `just bench-fio` | 50 min | `just plot-fio` |
+| fio | `just bench-fio-repl` | 1 h 50 | `just bench-fio` | 1 h 20 | `just plot-fio` |
 | memory pressure | `just bench-pressure-repl` | 30 min | `just bench-pressure` | 25 min | `just plot-pressure` |
 | page-table updates | `just bench-pgtable-sync-repl` | 3 to 20 min | `just bench-pgtable-sync-baseline` | 1 min | `just plot-pgtable-sync` |
 | locality | `just bench-locality-repl` | 10 min | | | `just stats` |
