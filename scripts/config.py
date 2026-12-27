@@ -76,7 +76,7 @@ MITOSIS_NUMACTL = os.path.join(
 )
 
 TMP_DIR = tempfile.gettempdir()
-TMP_DIR_ROCKSDB = os.path.join(TMP_DIR, "rocksdb")
+ROCKSDB_DATA_DIR = os.path.join(ROOT_DIR, "rocksdb-data")  # on disk, unlike /tmp
 
 # the ann bench's inputs: both are gitignored, so they are per machine
 ANN_DATA_DIR = os.path.join(ROOT_DIR, "ann", "data")

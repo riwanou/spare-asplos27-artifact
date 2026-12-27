@@ -23,8 +23,7 @@ Similar Intel machines with 4 and 2 nodes, 128 GB of memory and 100 GB of free d
 space should show the same trends. Their CPU name must be added to `ARCH_SUBNAMES`
 in `scripts/config.py` for the figures.
 
-The repository must be on disk. If `/tmp` is in memory, the default on Debian 13,
-`export TMPDIR=/var/tmp`.
+Clone the repository on a disk, not in a `tmpfs`: the experiments reboot the machine.
 
 ## 2. Installation
 
