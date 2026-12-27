@@ -17,11 +17,11 @@ the kernels, the benchmarks and the results of the paper.
 Debian 13 with root access, on two machines:
 
 - **Gold**: 4 nodes, 4x Xeon Gold 6130 (64 cores), 768 GB of memory, SATA SSD (Grid'5000 `yeti`)
-- **Silver**: 2 nodes, 2x Xeon Silver 4216 (32 cores), 384 GB of memory, SATA SSD
+- **Silver**: 2 nodes, 2x Xeon Silver 4216 (32 cores), 376 GB of memory, SATA SSD
 
-Similar Intel machines with 4 and 2 nodes, 128 GB of memory and 100 GB of free disk
-space should show the same trends. Their CPU name must be added to `ARCH_SUBNAMES`
-in `scripts/config.py` for the figures. For fio, `just read-penalty` measures their
+Similar Intel machines with 4 and 2 nodes, and 100 GB of free disk space, should show
+the same trends. Their CPU name must be added to `ARCH_SUBNAMES` in `scripts/config.py`
+for the figures. For fio, `just read-penalty` measures their
 read penalty with Intel MLC, which it downloads; it replaces the value of `gold` or
 `silver` in `READ_PENALTY`, in `scripts/bench_fio.py`.
 
@@ -40,6 +40,8 @@ git submodule update --init --depth 1
 uv sync
 just build
 ```
+
+The Mitosis, Hydra and Carrefour kernels are built in Docker containers.
 
 From the Zenodo archive, extract it instead of cloning, and skip `git submodule update`: RocksDB is included.
 
