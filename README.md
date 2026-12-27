@@ -41,6 +41,8 @@ uv sync
 just build
 ```
 
+From the Zenodo archive, extract it instead of cloning, and skip `git submodule update`: RocksDB is included.
+
 ### Basic test
 
 Duration: 15 min to install the kernel, 2 min to run.

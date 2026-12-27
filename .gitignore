@@ -12,3 +12,4 @@ paper/results/*/monitor/*_tmp.csv
 mlc
 microbench/bench_*
 !microbench/bench_*.[ch]
+/spare-asplos27-artifact.tar.gz

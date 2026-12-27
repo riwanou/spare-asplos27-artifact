@@ -235,3 +235,16 @@ paper dest=(out / "paper-data"):
         done
     done
     du -sh "$D"
+
+# the archive for Zenodo: the last commit, with the sources of rocksdb
+archive:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    git=$(git rev-parse --absolute-git-dir)
+    export GIT_INDEX_FILE=$git/archive-index
+    export GIT_ALTERNATE_OBJECT_DIRECTORIES=$git/modules/rocksdb/objects
+    git read-tree HEAD
+    git update-index --force-remove rocksdb
+    git read-tree --prefix=rocksdb/ HEAD:rocksdb
+    git archive --prefix=spare-asplos27-artifact/ -o spare-asplos27-artifact.tar.gz $(git write-tree)
+    rm "$GIT_INDEX_FILE"
