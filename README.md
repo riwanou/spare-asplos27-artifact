@@ -48,11 +48,13 @@ Duration: 15 min to install the kernel, 2 min to run.
 just -f kernels/justfile install spare
 just -f kernels/justfile boot spare     # closes the ssh connection
 
+cat /sys/kernel/mm/numa_replication/main_placement
 just bench-compare-spare stats-carrefour
 ```
 
-The last line of the table is the memory used by a region replicated on every node,
-one copy per node: 4.0x on Gold, 2.0x on Silver.
+`cat` prints `[bound] first_touch interleave dynamic`; the file only exists
+on the `spare` kernel. The last line of the table is the memory used by a region
+replicated on every node, one copy per node: 4.0x on Gold, 2.0x on Silver.
 
 ## 3. Experiments
 
