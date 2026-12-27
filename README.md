@@ -3,7 +3,7 @@
 SPARe replicates memory-mapped files across NUMA nodes. This repository contains
 the kernels, the benchmarks and the results of the paper.
 
-| | |
+| path | content |
 |---|---|
 | `kernels/` | SPARe and its baseline (Linux 7.3), Mitosis, Hydra, Carrefour |
 | `scripts/` | benchmarks (`bench_*`), figures (`plot_*`) and tables (`stats_*`), run by `just` |
