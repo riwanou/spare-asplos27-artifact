@@ -40,6 +40,20 @@ uv sync
 just build
 ```
 
+### Basic test
+
+Duration: 15 min to install the kernel, 2 min to run.
+
+```bash
+just -f kernels/justfile install spare
+just -f kernels/justfile boot spare     # closes the ssh connection
+
+just bench-compare-spare stats-carrefour
+```
+
+The last line of the table is the memory used by a region replicated on every node,
+one copy per node: 4.0x on Gold, 2.0x on Silver.
+
 ## 3. Experiments
 
 The three experiments below are independent. The kernels are installed from
