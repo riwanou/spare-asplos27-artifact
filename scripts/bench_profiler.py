@@ -5,7 +5,7 @@ import os
 import bench_ann
 import bench_fio
 import bench_rocksdb
-from config import RESULT_DIR_PROFILER, ROOT_DIR, TMP_DIR, sh
+from config import RESULT_DIR_PROFILER, SCRIPTS_DIR, TMP_DIR, sh
 
 # seconds between two passes. 0: no profiler, 0.01: almost without a pause
 INTERVALS = [0, 0.01, 1]
@@ -17,7 +17,7 @@ def profiled(cmd: str, interval: float, name: str) -> str:
     if not interval:
         return cmd
     table = f"{RESULT_DIR_PROFILER}/{name}-{interval}s.txt"
-    return f"({cmd}) & INT={interval} {ROOT_DIR}/profiler.py $! > '{table}'; wait $!"
+    return f"({cmd}) & INT={interval} {SCRIPTS_DIR}/profiler.py $! > '{table}'; wait $!"
 
 
 def run_ann(interval: float, run: int):

@@ -32,7 +32,7 @@ build-fio:
     make -C fio-3.40 -j
 
 build-ann:
-    uv run run.py build-ann
+    uv run scripts/run.py build-ann
 
 build-llama:
     #!/usr/bin/env bash
@@ -59,25 +59,25 @@ build-llama:
     cmake --build build --config Release --target llama-bench -- -j$(nproc)
 
 bench-rocksdb:
-    uv run run.py rocksdb
+    uv run scripts/run.py rocksdb
 
 bench-rocksdb-repl:
-    uv run run.py rocksdb-repl
+    uv run scripts/run.py rocksdb-repl
 
 bench-ann:
-    uv run run.py ann
+    uv run scripts/run.py ann
 
 bench-ann-repl:
-    uv run run.py ann-repl
+    uv run scripts/run.py ann-repl
 
 bench-locality-repl:
-    uv run run.py locality
+    uv run scripts/run.py locality
 
 bench-pressure:
-    uv run run.py ann-pressure
+    uv run scripts/run.py ann-pressure
 
 bench-pressure-repl:
-    uv run run.py ann-pressure-repl
+    uv run scripts/run.py ann-pressure-repl
 
 # fio read penalty: random 4 KiB page reads on every cpu, each on local memory
 # vs one shared interleaved buffer, P = 100 (local / il - 1)
@@ -89,7 +89,7 @@ read-penalty:
         curl -sL https://downloadmirror.intel.com/926327/mlc_v3.13.tgz | tar -xz -C mlc
         chmod +x mlc/Linux/mlc
     fi
-    uv run python -c "import config; config.tune_machine()"
+    PYTHONPATH=scripts uv run python -c "import config; config.tune_machine()"
     bw() { "$@" mlc/Linux/mlc --loaded_latency -d0 -t20 -R -b200m | tail -1 | awk '{print $3}'; }
     local=$(bw env)
     il=$(bw numactl --interleave=all)
@@ -97,63 +97,63 @@ read-penalty:
     awk -v l=$local -v i=$il 'BEGIN { printf "read_penalty %.0f\n", 100 * (l / i - 1) }'
 
 bench-fio:
-    uv run run.py fio
-    uv run run.py fio-written-default
+    uv run scripts/run.py fio
+    uv run scripts/run.py fio-written-default
 
 bench-fio-repl:
-    uv run run.py fio-repl
-    uv run run.py fio-written
+    uv run scripts/run.py fio-repl
+    uv run scripts/run.py fio-written
 
 bench-fio-pgt-spare:
-    uv run run.py fio-pgt-spare
+    uv run scripts/run.py fio-pgt-spare
 
 bench-fio-pgt-mitosis:
-    uv run run.py fio-pgt-mitosis
+    uv run scripts/run.py fio-pgt-mitosis
 
 bench-fio-pgt-hydra:
-    uv run run.py fio-pgt-hydra
+    uv run scripts/run.py fio-pgt-hydra
 
 bench-llama:
     #!/usr/bin/env bash
     . /opt/intel/oneapi/setvars.sh --config={{justfile_directory()}}/provision/oneapi.cfg
-    uv run run.py llama
+    uv run scripts/run.py llama
 
 bench-llama-repl:
     #!/usr/bin/env bash
     . /opt/intel/oneapi/setvars.sh --config={{justfile_directory()}}/provision/oneapi.cfg
-    uv run run.py llama-repl
+    uv run scripts/run.py llama-repl
 
 plot-ann:
-    uv run run.py plot-ann
+    uv run scripts/run.py plot-ann
 
 plot-rocksdb:
-    uv run run.py plot-rocksdb
+    uv run scripts/run.py plot-rocksdb
 
 plot-llama:
-    uv run run.py plot-llama
+    uv run scripts/run.py plot-llama
 
 plot-fio:
-    uv run run.py plot-fio
+    uv run scripts/run.py plot-fio
 
 plot-fio-pgtable:
-    uv run run.py plot-fio-pgtable
+    uv run scripts/run.py plot-fio-pgtable
 
 bench-pgtable-sync-baseline:
-    uv run run.py bench-pgtable-sync-baseline
+    uv run scripts/run.py bench-pgtable-sync-baseline
 
 bench-pgtable-sync-repl:
-    uv run run.py bench-pgtable-sync-repl
+    uv run scripts/run.py bench-pgtable-sync-repl
 
 plot-pgtable-sync:
-    uv run run.py plot-pgtable-sync
+    uv run scripts/run.py plot-pgtable-sync
 
 # page-table updates and memory, the same runs for both: microbench/compare.sh
 bench-compare-spare: build-micro
-    uv run run.py bench-spare
+    uv run scripts/run.py bench-spare
 
 # cost of profiler.py on the application, and what it reports
 bench-profiler:
-    uv run run.py bench-profiler
+    uv run scripts/run.py bench-profiler
 
 stats-profiler: (_table "profiler")
 
@@ -166,20 +166,20 @@ carrefour *cmd:
 
 # in its VM, from any kernel
 bench-carrefour: build-carrefour
-    uv run run.py bench-carrefour
+    uv run scripts/run.py bench-carrefour
 
 stats-carrefour: (_table "carrefour")
 
 stats-first-access: (_table "first-access")
 
 plot-pressure:
-    uv run run.py plot-pressure
+    uv run scripts/run.py plot-pressure
 
 stats:
-    uv run run.py stats-monitoring
+    uv run scripts/run.py stats-monitoring
 
 stats-pressure:
-    uv run run.py stats-pressure
+    uv run scripts/run.py stats-pressure
 
 # print a table and keep it with the figures
 _table name:
@@ -187,7 +187,7 @@ _table name:
     set -euo pipefail
     file="{{out}}/plots/tables/{{name}}.txt"
     mkdir -p "$(dirname "$file")"
-    uv run run.py stats-{{name}} | tee "$file"
+    uv run scripts/run.py stats-{{name}} | tee "$file"
     [ -s "$file" ] || rm "$file" # no results
 
 # what the paper uses, laid out clean in dest

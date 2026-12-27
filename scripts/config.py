@@ -66,7 +66,8 @@ NUM_THREADS = multiprocessing.cpu_count()
 PLATFORM = get_safe_platform_string()
 
 # paths are anchored to the repo, whatever the caller's directory
-ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.dirname(SCRIPTS_DIR)
 
 KERNELS_DIR = os.path.join(ROOT_DIR, "kernels")
 HYDRA_NUMACTL = os.path.join(KERNELS_DIR, "hydra-6.5/hydra-numactl/numactl")
@@ -114,7 +115,7 @@ MONITOR_PERF = os.path.join(MONITOR_DIR, "perf")
 
 def sh(cmd, cwd=None):
     # default to the repo, not the caller's cwd: these commands run the
-    # benches by relative script name ("uv run run_ann.py")
+    # benches by relative script name ("uv run scripts/run_ann.py")
     print(f"$ {cmd}")
     subprocess.run(
         cmd,

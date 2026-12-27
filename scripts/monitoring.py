@@ -14,6 +14,7 @@ from config import (
     MONITOR_PCM,
     MONITOR_PCM_MEMORY,
     MONITOR_PERF,
+    SCRIPTS_DIR,
     sh,
 )
 
@@ -53,7 +54,7 @@ class Monitoring:
             "pcm-memory", self.interval, f"-csv={MONITOR_PCM_MEMORY}_tmp.csv"
         )
         self.spawn(
-            *("uv", "run", "collect_mem.py"),
+            *("uv", "run", f"{SCRIPTS_DIR}/collect_mem.py"),
             *("-i", self.interval, "-csv", f"{MONITOR_MEM}_tmp.csv"),
         )
         self.start_perf()

@@ -17,7 +17,7 @@ REPL_EXTS = [".ivf", ".ann", ".usearch"]
 
 def run_bench(runner: str, dataset: str, tag: str, warmup: int = WARMUP) -> str:
     return (
-        f"uv run run_ann.py {runner} --bench --datasets {dataset}"
+        f"uv run scripts/run_ann.py {runner} --bench --datasets {dataset}"
         f" --tag {tag} --warmup-time {warmup}"
     )
 
@@ -32,7 +32,7 @@ def run_variant(tag: str, warmup: int = WARMUP, prepend: str = ""):
 
 def build_ann():
     """Download the datasets and build every index, keeping existing ones."""
-    sh("uv run run_ann.py --faiss --annoy --usearch")
+    sh("uv run scripts/run_ann.py --faiss --annoy --usearch")
 
 
 def run_bench_ann():
@@ -102,7 +102,7 @@ def run_bench_pressure(variant: PressureVariant, running_time: int) -> str:
 
     # no warmup, the phases split these runs
     cmd = (
-        f"uv run run_ann.py --usearch --bench --tag pressure-{variant.tag}"
+        f"uv run scripts/run_ann.py --usearch --bench --tag pressure-{variant.tag}"
         f" --datasets {PRESSURE_DATASET} --running-time {running_time}"
         f" --warmup-time 0"
     )

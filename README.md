@@ -6,36 +6,31 @@ the kernels, the benchmarks and the results of the paper.
 | | |
 |---|---|
 | `kernels/` | SPARe and its baseline (Linux 7.3), Mitosis, Hydra, Carrefour |
-| `bench_*.py`, `plot_*.py`, `stats_*.py` | benchmarks, figures and tables |
+| `scripts/` | benchmarks (`bench_*`), figures (`plot_*`) and tables (`stats_*`), run by `just` |
 | `microbench/` | page-table update, memory and first-access cost |
-| `profiler.py` | reports how each mapped file is accessed |
+| `scripts/profiler.py` | reports how each mapped file is accessed |
 | `output/` | `results/` and `plots/` of the benchmarks, created by the first run |
 | `paper/` | results and figures of the paper; `paper-data/` is what the paper includes, exported by `OUT=paper just paper` |
 
-The experiments use two machines running Debian 13, with root access. Absolute
-values vary between runs; the trends should match the paper.
+## 1. Requirements
 
-- **Gold**: 4 nodes, Xeon Gold 6130, Grid'5000 `yeti`
-- **Silver**: 2 nodes, Xeon Silver 4216
+Debian 13 with root access, on two machines:
 
-## 1. Machine
+- **Gold**: 4 nodes, 4x Xeon Gold 6130 (64 cores), 768 GB of memory, SATA SSD (Grid'5000 `yeti`)
+- **Silver**: 2 nodes, 2x Xeon Silver 4216 (32 cores), 384 GB of memory, SATA SSD
 
-Reservation of Gold, from the Grenoble frontend of Grid'5000:
+Similar Intel machines with 4 and 2 nodes, 128 GB of memory and 100 GB of free disk
+space should show the same trends. Their CPU name must be added to `ARCH_SUBNAMES`
+in `scripts/config.py` for the figures.
 
-```bash
-oarsub -q default -t deploy -t exotic -p yeti-1 -l host=1,walltime=14 -r "<YYYY-MM-DD> 19:00:00" \
-  "kadeploy3 debian13-min --env-version 2026101517 -m yeti-1.grenoble.grid5000.fr && sleep infinity"
-```
-
-On Gold, the repository must be in `/tmp`, as the root partition is too small. On
-Silver, `/tmp` is in memory: use another directory and `export TMPDIR=/var/tmp`.
+The repository must be on disk. If `/tmp` is in memory, the default on Debian 13,
+`export TMPDIR=/var/tmp`.
 
 ## 2. Installation
 
 Duration: 15 min.
 
 ```bash
-cd /tmp
 apt-get update && apt-get install -y git
 git clone --depth 1 https://github.com/riwanou/spare-asplos27-artifact.git
 cd spare-asplos27-artifact
@@ -49,14 +44,14 @@ just build
 
 The three experiments below are independent. The kernels are installed from
 Debian's kernel, in 10 to 15 min each. `boot` closes the ssh connection; after
-reconnecting, `uname -r` gives the running kernel. The benchmarks should run in
-`tmux`.
+reconnecting, `uname -r` gives the running kernel. `reboot` returns to Debian's.
+The benchmarks should run in `tmux`.
 
 Results are written to `output/results/`, figures to `output/plots/`, tables to
 `output/plots/tables/` and `output/results/<machine>/stats/`. `OUT=<directory>`
 selects another directory than `output/`, for benchmarks and figures.
 
-### 3.1 Carrefour (Gold, 15 min)
+### 3.1 Carrefour (Table 2, Gold, 15 min)
 
 The same microbenchmarks run on Carrefour and on SPARe, to compare the cost of
 page-table updates and the memory used by replication. Carrefour uses Linux 3.6
@@ -71,7 +66,7 @@ just bench-compare-spare                # on SPARe, 2 min
 just stats-carrefour                    # both, side by side
 ```
 
-### 3.2 Mitosis and Hydra (Silver, 40 min)
+### 3.2 Mitosis and Hydra (Figure 2, Silver, 40 min)
 
 ```bash
 just -f kernels/justfile install mitosis-4.17
@@ -109,34 +104,30 @@ just bench-linux                        # or the commands of column "linux"
 just plot                               # or the commands of column "output"
 ```
 
-| result | `spare` | time | `linux` | time | output |
-|---|---|---|---|---|---|
-| vector search | `just bench-ann-repl` | 10 min | `just bench-ann` | 45 min | `just plot-ann` |
-| first access | same | | same | | `just stats-first-access` |
-| RocksDB | `just bench-rocksdb-repl` | 2 h | `just bench-rocksdb` | 7 h 50 | `just plot-rocksdb` |
-| llama.cpp | `just bench-llama-repl` | 12 min | `just bench-llama` | 1 h | `just plot-llama` |
-| fio | `just bench-fio-repl` | 1 h 50 | `just bench-fio` | 1 h 20 | `just plot-fio` |
-| memory pressure | `just bench-pressure-repl` | 30 min | `just bench-pressure` | 25 min | `just plot-pressure` |
-| page-table updates | `just bench-pgtable-sync-repl` | 3 to 20 min | `just bench-pgtable-sync-baseline` | 1 min | `just plot-pgtable-sync` |
-| locality | `just bench-locality-repl` | 10 min | | | `just stats` |
-| profiler overhead | `just bench-profiler` | 45 min | | | `just stats-profiler` |
-
-A Grid'5000 reservation lasts at most 14 h, so the two kernels require separate
-reservations.
+| result | in the paper | `spare` | time | `linux` | time | output |
+|---|---|---|---|---|---|---|
+| vector search | Figure 7, Table 3 | `just bench-ann-repl` | 10 min | `just bench-ann` | 45 min | `just plot-ann`, `just stats` |
+| first access | 6.1.3 | same, and `just bench-compare-spare` | 2 min | same | | `just stats-first-access` |
+| RocksDB | Figure 5 | `just bench-rocksdb-repl` | 2 h | `just bench-rocksdb` | 7 h 50 | `just plot-rocksdb` |
+| llama.cpp | Figure 6 | `just bench-llama-repl` | 12 min | `just bench-llama` | 1 h | `just plot-llama` |
+| fio | Figure 4 | `just bench-fio-repl` | 1 h 50 | `just bench-fio` | 1 h 20 | `just plot-fio` |
+| memory pressure | Figure 8 | `just bench-pressure-repl` | 30 min | `just bench-pressure` | 25 min | `just plot-pressure` |
+| page-table updates | Figure 3 | `just bench-pgtable-sync-repl` | 3 to 20 min | `just bench-pgtable-sync-baseline` | 1 min | `just plot-pgtable-sync` |
+| locality | Table 1 | `just bench-locality-repl` | 10 min | | | `just stats` |
+| profiler overhead | 4.3 | `just bench-profiler` | 45 min | | | `just stats-profiler` |
 
 ## 4. Figures on another computer
 
-The machine is erased at the end of a reservation; `output/` must be copied
-beforehand. The figures can then be drawn on any Linux computer with `git`,
-`rsync`, a C++ compiler, [uv](https://docs.astral.sh/uv/) and
-[just](https://just.systems):
+The figures can be drawn on any Linux computer with `git`, `rsync`, a C++ compiler,
+[uv](https://docs.astral.sh/uv/) and [just](https://just.systems), from a copy of
+`output/`:
 
 ```bash
 git clone --depth 1 https://github.com/riwanou/spare-asplos27-artifact.git
 cd spare-asplos27-artifact
 uv sync
 
-rsync -a root@<machine>:/tmp/spare-asplos27-artifact/output/ output/
+rsync -a root@<machine>:<path>/spare-asplos27-artifact/output/ output/
 just plot                               # 1 min, every available result
 OUT=paper just plot                     # the results of the paper
 ```
@@ -182,9 +173,9 @@ Settings in `/sys/kernel/mm/numa_replication/`:
 | `free_percent` | 10 | memory kept free by the restoration, in % |
 | `pgtable_only` | 0 | 1: replicate the page tables only |
 
-`profiler.py` reports, per mapped file, the share of pages accessed and written.
+`scripts/profiler.py` reports, per mapped file, the share of pages accessed and written.
 Files that are widely accessed and rarely written benefit from replication:
 
 ```bash
-<program> & ./profiler.py $!
+<program> & ./scripts/profiler.py $!
 ```

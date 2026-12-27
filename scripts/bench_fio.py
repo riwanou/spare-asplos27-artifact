@@ -17,7 +17,7 @@ TEMP_JSON = "/tmp/fio_run_tmp.json"
 
 # bench.fio maps this file; replication registers it by name
 FIO_FILE = "fio_readwrite"
-# a disk filesystem, not tmpfs: writeback is part of what is measured
+# in the paper: on disk on Gold, tmpfs on Silver
 FIO_DIR = os.environ.get("FIO_DIR", "/tmp")
 
 

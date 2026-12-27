@@ -26,7 +26,7 @@ LOAD_ENV = f"DB_DIR={DB_DIR} WAL_DIR={WAL_DIR} NUM_KEYS={NUM_KEYS} CACHE_SIZE={C
 NUM_NEXTS_PER_SEEK = 200
 BENCH_ENV = f"{LOAD_ENV} DURATION={DURATION} STATS_INTERVAL_SECONDS={STAT_INTERVAL_SECONDS} NUM_THREADS={NUM_THREADS} NUM_NEXTS_PER_SEEK={NUM_NEXTS_PER_SEEK}"
 BENCHMARK_SCRIPT = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
+    config.ROOT_DIR,
     "rocksdb",
     "tools",
     "benchmark.sh",

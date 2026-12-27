@@ -12,7 +12,7 @@ WARMUP_BALANCING = 60
 def run(tag: str, numactl: str = "", warmup: int = WARMUP, repl: bool = False):
     """No numactl: every CPU, and the kernel default first touch."""
     cmd = (
-        f"{numactl}uv run run_ann.py {RUNNER} --bench --datasets {DATASET}"
+        f"{numactl}uv run scripts/run_ann.py {RUNNER} --bench --datasets {DATASET}"
         f" --tag {tag} --warmup-time {warmup}"
         f" --result-dir {RESULT_DIR_LOCALITY}"
     )

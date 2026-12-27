@@ -3,8 +3,8 @@ sample its counters, to see what replication does under pressure.
 
 The bench itself and its variants live in bench_ann.
 
-    uv run run.py ann-pressure         # stock kernel variants
-    uv run run.py ann-pressure-repl    # patched kernel variants
+    uv run scripts/run.py ann-pressure         # stock kernel variants
+    uv run scripts/run.py ann-pressure-repl    # patched kernel variants
 """
 
 import csv
