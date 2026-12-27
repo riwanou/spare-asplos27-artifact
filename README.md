@@ -193,3 +193,8 @@ Files that are widely accessed and rarely written benefit from replication:
 ```bash
 <program> & ./scripts/profiler.py $!
 ```
+
+## License
+
+MIT, see `LICENSE`. The kernels, including SPARe, are under GPL-2.0; fio, llama.cpp
+and RocksDB keep their own licenses.
