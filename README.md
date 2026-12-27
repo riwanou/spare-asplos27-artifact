@@ -21,7 +21,9 @@ Debian 13 with root access, on two machines:
 
 Similar Intel machines with 4 and 2 nodes, 128 GB of memory and 100 GB of free disk
 space should show the same trends. Their CPU name must be added to `ARCH_SUBNAMES`
-in `scripts/config.py` for the figures.
+in `scripts/config.py` for the figures. For fio, `just read-penalty` measures their
+read penalty with Intel MLC, which it downloads; it replaces the value of `gold` or
+`silver` in `READ_PENALTY`, in `scripts/bench_fio.py`.
 
 Clone the repository on a disk, not in a `tmpfs`: the experiments reboot the machine.
 
